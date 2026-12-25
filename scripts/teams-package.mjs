@@ -1,0 +1,1 @@
+/* Stub. The check script runs first. */
