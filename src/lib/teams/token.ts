@@ -12,6 +12,12 @@
 
 import { teamsSkipAuth } from "./skip-auth";
 
+export function botConfigured(): boolean {
+  return Boolean(
+    process.env.BOT_CLIENT_ID && process.env.BOT_CLIENT_SECRET && process.env.BOT_TENANT_ID,
+  );
+}
+
 let cached: { token: string; expiresAt: number } | null = null;
 
 export async function connectorToken(): Promise<string | null> {

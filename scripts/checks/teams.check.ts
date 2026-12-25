@@ -1,0 +1,625 @@
+/*
+ * Checks for the Teams bot: who may send messages, the bot's own sign-in, and
+ * exactly one final message for every question. Run with:
+ *   pnpm exec tsx scripts/checks/teams.check.ts
+ * Exits 1 when a check fails. Nothing here reaches the network.
+ */
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import Module, { createRequire } from "node:module";
+import { format } from "node:util";
+import {
+  ClientAssertionCredential,
+  ClientSecretCredential,
+  ManagedIdentityCredential,
+} from "@azure/identity";
+import { streamText, type TextStreamPart, type ToolSet } from "ai";
+import { MockLanguageModelV4 } from "ai/test";
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { AgentTimeoutError, finishMessage, userMessageFor } from "../../src/lib/agent/errors";
+import { userTag } from "../../src/lib/client-ip";
+import { runAnswer } from "../../src/lib/teams/run";
+import { botConfigured, connectorToken } from "../../src/lib/teams/token";
+import { validateTeamsRequest } from "../../src/lib/teams/validate";
+
+const BOT = "00000000-0000-4000-8000-0000000000b0";
+const TENANT = "00000000-0000-4000-8000-0000000000c0";
+const OTHER = "00000000-0000-4000-8000-0000000000ff";
+const USER = "00000000-0000-4000-8000-0000000000a0";
+const NAME = "Test Person";
+const QUESTION = "Which facility is due next?";
+const CONVERSATION = "conversation-1";
+const SERVICE_URL = "https://connector.example/teams/";
+const ISSUER = "https://api.botframework.com";
+const KEYS_URL = "https://login.botframework.com/v1/.well-known/keys";
+
+const TIMEOUT_TEXT = userMessageFor(new AgentTimeoutError("test"));
+const COST_ERROR = {
+  statusCode: 403,
+  message: "LLM cost quota is exceeded. Try again in 30 minutes and 36 seconds.",
+};
+const COST_TEXT = userMessageFor(COST_ERROR);
+
+let failures = 0;
+async function check(name: string, run: () => void | Promise<void>) {
+  try {
+    await run();
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failures++;
+    console.error(`  ✗ ${name}\n${e instanceof Error ? e.message : e}`);
+  }
+}
+
+/** Everything the code under test logged. */
+const logs: string[] = [];
+async function quietly<T>(run: () => Promise<T>): Promise<T> {
+  const real = { ...console };
+  const keep = (...parts: unknown[]) => void logs.push(format(...parts));
+  Object.assign(console, { log: keep, info: keep, warn: keep, error: keep });
+  try {
+    return await run();
+  } finally {
+    Object.assign(console, real);
+  }
+}
+
+/* ── who may send messages ─────────────────────────────────────────── */
+
+async function testKeys() {
+  const teams = await generateKeyPair("RS256");
+  const webchat = await generateKeyPair("RS256");
+  const stranger = await generateKeyPair("RS256");
+  const jwks = {
+    keys: [
+      { ...(await exportJWK(teams.publicKey)), kid: "teams", use: "sig", endorsements: ["msteams"] },
+      { ...(await exportJWK(webchat.publicKey)), kid: "webchat", use: "sig", endorsements: ["webchat"] },
+    ],
+  };
+  return { teams, webchat, stranger, jwks };
+}
+type Keys = Awaited<ReturnType<typeof testKeys>>;
+
+type TokenChanges = {
+  issuer?: string;
+  audience?: string;
+  serviceurl?: string;
+  expiresIn?: number;
+  signer?: "teams" | "webchat" | "stranger";
+  kid?: string;
+};
+async function bearer(keys: Keys, changes: TokenChanges = {}): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const signer = changes.signer ?? "teams";
+  const token = await new SignJWT({ serviceurl: changes.serviceurl ?? SERVICE_URL })
+    .setProtectedHeader({ alg: "RS256", kid: changes.kid ?? signer })
+    .setIssuer(changes.issuer ?? ISSUER)
+    .setAudience(changes.audience ?? BOT)
+    .setExpirationTime(now + (changes.expiresIn ?? 600))
+    .sign(keys[signer].privateKey);
+  return `Bearer ${token}`;
+}
+
+const message = (text: string, changes: object = {}) => ({
+  type: "message",
+  text,
+  channelId: "msteams",
+  serviceUrl: SERVICE_URL,
+  channelData: { tenant: { id: TENANT } },
+  conversation: { id: CONVERSATION, conversationType: "personal", tenantId: TENANT },
+  from: { id: "29:test-user", name: NAME, aadObjectId: USER },
+  recipient: { id: "28:test-bot" },
+  ...changes,
+});
+
+async function checkValidation(keys: Keys) {
+  const keySet = createLocalJWKSet(keys.jwks);
+  const validate = (header: string | null, activity = message(QUESTION)) =>
+    validateTeamsRequest(header, activity, keySet);
+
+  await check("a correct token is accepted", async () => {
+    assert.deepEqual(await validate(await bearer(keys)), { ok: true });
+  });
+  await check("the tenant may be in the conversation only", async () => {
+    const activity = message(QUESTION, { channelData: undefined });
+    assert.deepEqual(await validate(await bearer(keys), activity), { ok: true });
+  });
+
+  // Every case differs from the accepted one in exactly one point.
+  const refused: [name: string, reason: RegExp, token: TokenChanges | null, activity?: object][] = [
+    ["a missing token", /bearer/, null],
+    ["a wrong key", /signature/, { signer: "stranger", kid: "teams" }],
+    ["an unknown key", /no applicable key/, { signer: "stranger" }],
+    ["a wrong audience", /"aud"/, { audience: OTHER }],
+    ["a wrong issuer", /"iss"/, { issuer: "https://issuer.example" }],
+    ["an expired token", /"exp"/, { expiresIn: -600 }],
+    ["a token for another serviceUrl", /serviceUrl/, { serviceurl: "https://other.example/" }],
+    ["another serviceUrl in the activity", /serviceUrl/, {}, { serviceUrl: "https://other.example/" }],
+    ["a missing serviceUrl", /serviceUrl/, {}, { serviceUrl: undefined }],
+    ["a wrong channel", /channel/, {}, { channelId: "webchat" }],
+    ["a missing channel", /channel/, {}, { channelId: undefined }],
+    ["a signing key of another channel", /channel/, { signer: "webchat" }],
+    ["a wrong tenant", /tenant/, {}, { channelData: { tenant: { id: OTHER } } }],
+    [
+      "a wrong tenant in the conversation",
+      /tenant/,
+      {},
+      { conversation: { id: CONVERSATION, conversationType: "personal", tenantId: OTHER } },
+    ],
+    [
+      "a missing tenant",
+      /tenant/,
+      {},
+      { channelData: {}, conversation: { id: CONVERSATION, conversationType: "personal" } },
+    ],
+  ];
+  for (const [name, reason, token, changes] of refused) {
+    await check(`${name} is refused`, async () => {
+      const header = token && (await bearer(keys, token));
+      const verdict = await validate(header, message(QUESTION, changes));
+      assert.equal(verdict.ok, false);
+      assert.match(verdict.ok ? "" : verdict.reason, reason);
+    });
+  }
+}
+
+/* ── sign-in of the bot ────────────────────────────────────────────── */
+
+const identityScopes: string[] = [];
+const signIns: { tenantId?: string; scope: string; assertion?: string }[] = [];
+let entraError: Error | null = null;
+
+/** Replaces only the calls to Microsoft Entra ID and to the identity endpoint. */
+function fakeEntra() {
+  const token = (value: string) => ({ token: value, expiresOnTimestamp: Date.now() + 3_600_000 });
+  ManagedIdentityCredential.prototype.getToken = async (scope) => {
+    identityScopes.push(String(scope));
+    return token("identity-token");
+  };
+  ClientAssertionCredential.prototype.getToken = async function (scope) {
+    const { tenantId, getAssertion } = this as unknown as {
+      tenantId: string;
+      getAssertion: () => Promise<string>;
+    };
+    signIns.push({ tenantId, scope: String(scope), assertion: await getAssertion() });
+    if (entraError) throw entraError;
+    return token("bot-token");
+  };
+  ClientSecretCredential.prototype.getToken = async (scope) => {
+    signIns.push({ scope: String(scope) });
+    return token("secret-token");
+  };
+}
+
+/** What the credential throws when Entra ID refuses: the text names tenant and identity. */
+const refusal = () => {
+  const text = `Description: AADSTS700213: No matching record for subject '${USER}' in '${TENANT}'`;
+  const cause = Object.assign(new Error(`invalid_client: ${text}`), {
+    name: "ServerError",
+    errorCode: "invalid_client",
+    status: 401,
+  });
+  return Object.assign(new Error(cause.message, { cause }), { name: "AuthenticationRequiredError" });
+};
+
+async function atTime<T>(offsetMs: number, run: () => Promise<T>): Promise<T> {
+  const realNow = Date.now;
+  Date.now = () => realNow() + offsetMs;
+  try {
+    return await run();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+async function checkSignIn() {
+  await check("the bot is configured with an identity or a secret", () => {
+    assert.equal(botConfigured(), true, "identity");
+    delete process.env.AZURE_CLIENT_ID;
+    assert.equal(botConfigured(), false, "neither");
+    process.env.BOT_CLIENT_SECRET = "test-secret";
+    assert.equal(botConfigured(), true, "secret");
+    delete process.env.BOT_CLIENT_SECRET;
+    process.env.AZURE_CLIENT_ID = OTHER;
+    delete process.env.BOT_TENANT_ID;
+    assert.equal(botConfigured(), false, "no tenant");
+    process.env.BOT_TENANT_ID = TENANT;
+  });
+
+  await check("a refused sign-in is remembered for 60 seconds and logged without details", async () => {
+    entraError = refusal();
+    const first = logs.length;
+    const attempt = () => quietly(() => connectorToken().then(() => "a token", (e: Error) => e.message));
+    const reason = await attempt();
+    assert.match(String(reason), /401.*invalid_client.*AADSTS700213/);
+    await attempt();
+    await atTime(59_000, attempt);
+    assert.equal(signIns.length, 1, "requests within 60 seconds");
+    assert.equal(logs.length - first, 1, "log lines");
+    for (const text of [String(reason), ...logs.slice(first)]) {
+      assert.ok(!text.includes(TENANT) && !text.includes(USER), "the reason names an ID");
+    }
+  });
+
+  await check("the token of the managed identity signs the bot in", async () => {
+    entraError = null;
+    signIns.length = 0;
+    identityScopes.length = 0;
+    const tokens = await atTime(61_000, () => Promise.all([connectorToken(), connectorToken()]));
+    assert.deepEqual(tokens, ["bot-token", "bot-token"]);
+    assert.deepEqual(identityScopes, ["api://AzureADTokenExchange/.default"]);
+    assert.deepEqual(signIns, [
+      {
+        tenantId: TENANT,
+        scope: "https://api.botframework.com/.default",
+        assertion: "identity-token",
+      },
+    ]);
+  });
+
+  await check("a client secret is used only when it is set", async () => {
+    process.env.BOT_CLIENT_SECRET = "test-secret";
+    try {
+      const file = load.resolve("../../src/lib/teams/token");
+      const loaded = load.cache[file];
+      delete load.cache[file];
+      const fresh = load(file) as typeof import("../../src/lib/teams/token");
+      load.cache[file] = loaded;
+      assert.equal(await fresh.connectorToken(), "secret-token");
+    } finally {
+      delete process.env.BOT_CLIENT_SECRET;
+    }
+  });
+}
+
+/* ── one run, one final message ────────────────────────────────────── */
+
+type Part = TextStreamPart<ToolSet>;
+const part = (value: object) => value as Part;
+const text = (value: string) => part({ type: "text-delta", id: "1", text: value });
+const finish = (finishReason: string) => part({ type: "finish", finishReason });
+async function* streamOf(...parts: (Part | Error)[]) {
+  for (const next of parts) {
+    if (next instanceof Error) throw next;
+    yield next;
+  }
+}
+
+type Outcome = { updates: string[]; finals: string[]; stored: string[] };
+async function run(
+  stream: AsyncIterable<Part>,
+  options: { failedFinals?: number; storeFails?: boolean; onUpdate?: () => void } = {},
+): Promise<Outcome> {
+  const outcome: Outcome = { updates: [], finals: [], stored: [] };
+  let failedFinals = options.failedFinals ?? 0;
+  const streamer = {
+    update: async (value: string) => {
+      outcome.updates.push(value);
+      options.onUpdate?.();
+    },
+    finish: async (value: string) => {
+      if (failedFinals-- > 0) throw new Error("sendActivity failed (413)");
+      outcome.finals.push(value);
+    },
+  };
+  const store = async (value: string) => {
+    if (options.storeFails) throw new Error("not stored");
+    outcome.stored.push(value);
+  };
+  await quietly(() => runAnswer(stream, streamer, store).catch(() => {}));
+  return outcome;
+}
+
+async function checkRun() {
+  await check("a finished answer is sent once and stored", async () => {
+    const { updates, finals, stored } = await run(streamOf(text("Two "), text("surveys"), finish("stop")));
+    assert.deepEqual(updates, ["Two ", "Two surveys"]);
+    assert.deepEqual(finals, ["Two surveys"]);
+    assert.deepEqual(stored, ["Two surveys"]);
+  });
+  await check("a chart block is not sent", async () => {
+    const { finals } = await run(streamOf(text("See:\n```chart\n{}\n```"), finish("stop")));
+    assert.equal(finals.length, 1);
+    assert.doesNotMatch(finals[0], /```/);
+  });
+
+  const failed: [name: string, stream: () => AsyncIterable<Part>, sentence: string][] = [
+    ["an abort part gives the timeout sentence", () => streamOf(part({ type: "abort" })), TIMEOUT_TEXT],
+    [
+      "a cost-limit error object gives the cost sentence",
+      () => streamOf(part({ type: "error", error: COST_ERROR })),
+      COST_TEXT,
+    ],
+    [
+      "a daily-limit error gives its sentence",
+      () => streamOf(part({ type: "error", error: Object.assign(new Error(), { kind: "daily-limit" }) })),
+      userMessageFor({ kind: "daily-limit" }),
+    ],
+    [
+      "a broken stream gives the general sentence",
+      () => streamOf(new Error("secret-detail")),
+      userMessageFor(new Error()),
+    ],
+    ["an answer without a finish part gives a sentence", () => streamOf(), finishMessage(undefined) ?? ""],
+    ...["length", "content-filter", "tool-calls", "error", "other"].map(
+      (reason): [string, () => AsyncIterable<Part>, string] => [
+        `finish reason ${reason} gives its sentence`,
+        () => streamOf(finish(reason)),
+        finishMessage(reason) ?? "",
+      ],
+    ),
+  ];
+  for (const [name, stream, sentence] of failed) {
+    await check(`${name}, nothing is stored`, async () => {
+      const bare = await run(stream());
+      assert.deepEqual(bare.finals, [sentence]);
+      assert.deepEqual(bare.stored, []);
+      // Teams refuses a final text that does not contain the streamed text.
+      const partial = await run(
+        (async function* () {
+          yield text("Half an ");
+          yield* stream();
+        })(),
+      );
+      assert.deepEqual(partial.finals, [`Half an \n\n${sentence}`]);
+      assert.deepEqual(partial.stored, []);
+    });
+  }
+
+  await check("an empty answer is one message and is not stored", async () => {
+    const { finals, stored } = await run(streamOf(finish("stop")));
+    assert.equal(finals.length, 1);
+    assert.deepEqual(stored, []);
+  });
+  await check("a failed store does not send a second message", async () => {
+    const { finals } = await run(streamOf(text("Answer"), finish("stop")), { storeFails: true });
+    assert.deepEqual(finals, ["Answer"]);
+  });
+  await check("an answer that cannot be sent is replaced by a short sentence", async () => {
+    const { finals, stored } = await run(streamOf(text("Answer"), finish("stop")), { failedFinals: 1 });
+    assert.deepEqual(finals, [userMessageFor(new Error())]);
+    assert.deepEqual(stored, []);
+  });
+  await check("a time limit in the real SDK stream gives the timeout sentence", async () => {
+    const limit = new AbortController();
+    const model = new MockLanguageModelV4({
+      doStream: async ({ abortSignal }) => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "text-start", id: "1" });
+            controller.enqueue({ type: "text-delta", id: "1", delta: "Half" });
+            abortSignal?.addEventListener("abort", () => controller.error(abortSignal.reason));
+          },
+        }),
+      }),
+    });
+    const { fullStream } = streamText({ model, prompt: QUESTION, abortSignal: limit.signal });
+    const { finals, stored } = await run(fullStream as AsyncIterable<Part>, {
+      onUpdate: () => limit.abort(new DOMException("timed out", "TimeoutError")),
+    });
+    assert.deepEqual(finals, [`Half\n\n${TIMEOUT_TEXT}`]);
+    assert.deepEqual(stored, []);
+  });
+}
+
+/* ── the endpoint ──────────────────────────────────────────────────── */
+
+const load = createRequire(__filename);
+function fakeModule(path: string, exports: object) {
+  const file = load.resolve(path);
+  const fake = new Module(file);
+  fake.exports = exports;
+  fake.loaded = true;
+  load.cache[file] = fake;
+}
+
+type Post = { url: string; authorization: string | null; type: string; text: string };
+const posts: Post[] = [];
+/** Bot Framework keys and the Bot Connector. Every other address is an error. */
+function fakeNetwork(keys: Keys) {
+  globalThis.fetch = async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.endsWith("/.well-known/openidconfiguration")) return Response.json({ jwks_uri: KEYS_URL });
+    if (url === KEYS_URL) return Response.json(keys.jwks);
+    if (!url.startsWith(SERVICE_URL)) throw new Error("unexpected request");
+    const body = JSON.parse(String(init?.body)) as { type: string; text: string };
+    posts.push({ url, authorization: new Headers(init?.headers).get("authorization"), ...body });
+    return Response.json({ id: "stream-1" });
+  };
+}
+
+async function checkEndpoint(keys: Keys) {
+  fakeNetwork(keys);
+
+  const tasks: (() => Promise<void>)[] = [];
+  fakeModule("next/server", {
+    ...load("next/server"),
+    after: (task: () => Promise<void>) => void tasks.push(task),
+  });
+
+  const agentUsers: (string | undefined)[] = [];
+  let agentSignal: AbortSignal | undefined;
+  let agentStream: () => AsyncIterable<Part> = () => streamOf(text("Answer"), finish("stop"));
+  let buildError: unknown = null;
+  fakeModule("../../src/lib/agent/agent", {
+    buildAgent: (_surface: string, userKey?: string) => {
+      agentUsers.push(userKey);
+      if (buildError) throw buildError;
+      return {
+        stream: async (options: { abortSignal?: AbortSignal }) => {
+          agentSignal = options.abortSignal;
+          return { fullStream: agentStream() };
+        },
+      };
+    },
+  });
+
+  const stored: { role: string; text: string }[] = [];
+  let webId: string | null = "web-id";
+  let pairingFails = false;
+  fakeModule("../../src/lib/agent/memory", {
+    loadThread: async () => [],
+    appendThread: async (_key: string, messages: typeof stored) => void stored.push(...messages),
+    toModelMessages: () => [],
+    resolveTeamsThreadKey: async () => "teams-thread",
+    resolvePairCode: async () => webId,
+    savePairing: async () => {
+      if (pairingFails) throw new Error("not stored");
+    },
+  });
+
+  const limits = new Map<AbortSignal, number>();
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  AbortSignal.timeout = (ms) => {
+    const signal = realTimeout(ms);
+    limits.set(signal, ms);
+    return signal;
+  };
+
+  const route = load("../../src/app/api/messages/route") as typeof import("../../src/app/api/messages/route");
+  const post = (body: string, authorization?: string) =>
+    quietly(() =>
+      route.POST(
+        new Request("https://demo.example/api/messages", {
+          method: "POST",
+          headers: authorization ? { authorization } : {},
+          body,
+        }),
+      ),
+    );
+  /** Sends one signed activity and runs the background work as the server would. */
+  async function send(activity: object) {
+    posts.length = tasks.length = stored.length = 0;
+    const response = await post(JSON.stringify(activity), await bearer(keys));
+    const sentBefore = posts.length;
+    const scheduled = tasks.length;
+    await quietly(async () => {
+      for (const task of tasks.splice(0)) await task();
+    });
+    const finals = posts.filter((p) => p.type === "message").map((p) => p.text);
+    return { status: response.status, body: await response.text(), sentBefore, scheduled, finals };
+  }
+
+  await check("GET shows whether the bot can sign in", async () => {
+    const get = async (offsetMs = 0) => {
+      const { endpoint, ...rest } = await (await quietly(() => atTime(offsetMs, async () => route.GET()))).json();
+      assert.equal(typeof endpoint, "string");
+      return rest;
+    };
+    assert.deepEqual(await get(), { configured: true, outboundAuth: "ok" });
+    entraError = refusal();
+    assert.deepEqual(await get(), { configured: true, outboundAuth: "failed" });
+    entraError = null;
+    assert.deepEqual(await get(61_000), { configured: true, outboundAuth: "ok" });
+    delete process.env.AZURE_CLIENT_ID;
+    assert.deepEqual(await get(), { configured: false, outboundAuth: "not-configured" });
+    assert.equal((await post(JSON.stringify(message(QUESTION)))).status, 503);
+    process.env.AZURE_CLIENT_ID = OTHER;
+  });
+  await check("POST refuses invalid JSON with 400", async () => {
+    for (const body of ["{", "null", "1"]) assert.equal((await post(body)).status, 400, body);
+  });
+  await check("POST refuses a missing or wrong token with 401 and no reason", async () => {
+    const wrong = await bearer(keys, { audience: OTHER });
+    for (const header of [undefined, "Bearer self-made", wrong]) {
+      const response = await post(JSON.stringify(message(QUESTION)), header);
+      assert.equal(response.status, 401);
+      assert.equal(await response.text(), "unauthorized");
+    }
+    assert.equal(tasks.length, 0, "background work");
+  });
+  await check("a question is acknowledged first and answered once", async () => {
+    const result = await send(message(QUESTION));
+    assert.deepEqual(result, { status: 200, body: "", sentBefore: 0, scheduled: 1, finals: ["Answer"] });
+    assert.ok(posts.every((p) => p.authorization === "Bearer bot-token"));
+    assert.deepEqual(stored.map((m) => [m.role, m.text]), [["user", QUESTION], ["assistant", "Answer"]]);
+    assert.deepEqual(agentUsers.splice(0), [userTag(USER)]);
+    assert.equal(agentSignal && limits.get(agentSignal), 110_000);
+  });
+  await check("a run that fails before the stream starts gives the same error reply", async () => {
+    buildError = COST_ERROR;
+    const { finals } = await send(message(QUESTION));
+    buildError = null;
+    assert.deepEqual(finals, [COST_TEXT]);
+    assert.deepEqual(stored, []);
+  });
+  await check("a run that is stopped halfway gives one final message", async () => {
+    agentStream = () => streamOf(text("Half"), part({ type: "abort" }));
+    const { finals } = await send(message(QUESTION));
+    assert.deepEqual(finals, [`Half\n\n${TIMEOUT_TEXT}`]);
+    assert.deepEqual(stored, []);
+  });
+  await check("the user hears whether the pairing was saved", async () => {
+    const linked = await send(message("pair ABC234"));
+    assert.equal(linked.finals.length, 1);
+    assert.match(linked.finals[0], /Linked/);
+    pairingFails = true;
+    const failedPairing = await send(message("pair ABC234"));
+    assert.equal(failedPairing.finals.length, 1);
+    assert.match(failedPairing.finals[0], /could not be saved/);
+    webId = null;
+    const expired = await send(message("pair ABC234"));
+    assert.equal(expired.finals.length, 1);
+    assert.match(expired.finals[0], /isn't valid anymore/);
+  });
+  await check("message 21 of one user is refused with a sentence, other users are not", async () => {
+    const from = (aadObjectId: string) => message("", { from: { id: "29:other", name: NAME, aadObjectId } });
+    const [welcome] = (await send(from(OTHER))).finals;
+    assert.match(welcome, /Insight Assistant/);
+    for (let i = 2; i <= 20; i++) assert.deepEqual((await send(from(OTHER))).finals, [welcome], `message ${i}`);
+    const { finals } = await send(from(OTHER));
+    assert.equal(finals.length, 1);
+    assert.match(finals[0], /try again/);
+    assert.deepEqual((await send(from(BOT))).finals, [welcome]);
+  });
+}
+
+/* ── logs and leftovers ────────────────────────────────────────────── */
+
+async function checkLeftovers() {
+  await check("no log line has a name, an ID, a token or message text", () => {
+    assert.ok(logs.length > 0, "nothing was logged");
+    const secrets = [NAME, USER, OTHER, TENANT, BOT, CONVERSATION, QUESTION, "Half", "-token", "eyJ"];
+    for (const line of logs) {
+      for (const secret of secrets) assert.ok(!line.includes(secret), `found "${secret}" in: ${line}`);
+    }
+  });
+  await check("the switch without token checks and the old host are gone", () => {
+    const old = /TEAMS_SKIP[_]AUTH|wait[U]ntil|verce[l]/i;
+    const files = [
+      "src/app/api/messages/route.ts",
+      ...["token", "validate", "connector", "run"].map((name) => `src/lib/teams/${name}.ts`),
+      "scripts/checks/teams.check.ts",
+    ];
+    for (const file of files) assert.ok(!old.test(readFileSync(file, "utf8")), file);
+    assert.ok(!existsSync("src/lib/teams/skip-auth.ts"), "skip-auth.ts exists");
+  });
+}
+
+async function main() {
+  delete process.env.BOT_CLIENT_SECRET;
+  process.env.BOT_CLIENT_ID = BOT;
+  process.env.BOT_TENANT_ID = TENANT;
+  process.env.AZURE_CLIENT_ID = OTHER;
+  const keys = await testKeys();
+  fakeEntra();
+  await checkValidation(keys);
+  await checkSignIn();
+  await checkRun();
+  await checkEndpoint(keys);
+  await checkLeftovers();
+}
+
+// A promise that never settles would end the process early, so only the last line may set 0.
+process.exitCode = 1;
+main().then(
+  () => {
+    console.log(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) failed.`);
+    process.exit(failures === 0 ? 0 : 1);
+  },
+  (e) => {
+    console.error(e);
+    process.exit(1);
+  },
+);

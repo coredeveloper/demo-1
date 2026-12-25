@@ -12,7 +12,7 @@
  * (the Playground sends unauthenticated requests by design). Never set it on
  * a deployed environment.
  */
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 
 const OPENID_CONFIG_URL =
   "https://login.botframework.com/v1/.well-known/openidconfiguration";
@@ -44,6 +44,7 @@ export type ValidationResult = { ok: true } | { ok: false; reason: string };
 export async function validateTeamsRequest(
   authHeader: string | null,
   activity: { serviceUrl?: string },
+  keys?: JWTVerifyGetKey,
 ): Promise<ValidationResult> {
   if (!process.env.BOT_CLIENT_ID) {
     return { ok: false, reason: "BOT_CLIENT_ID is not configured" };
@@ -54,7 +55,7 @@ export async function validateTeamsRequest(
   const token = authHeader.slice("Bearer ".length).trim();
 
   try {
-    const { payload } = await jwtVerify(token, await getJwks(), {
+    const { payload } = await jwtVerify(token, keys ?? (await getJwks()), {
       issuer: ISSUER,
       audience: process.env.BOT_CLIENT_ID,
       algorithms: ["RS256"],
