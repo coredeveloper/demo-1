@@ -1,31 +1,54 @@
 /*
- * One run of the agent, sent to Teams. Stub: still the loop of messages/route.ts.
+ * One run of the agent, turned into exactly one final Teams message.
  */
 import type { TextStreamPart, ToolSet } from "ai";
+import { AgentTimeoutError, errorKind, finishMessage, userMessageFor } from "@/lib/agent/errors";
 import { stripChartFences, type TeamsStreamer } from "./connector";
+
+/** For logs. SDK errors carry the whole request with the conversation, so never log the error itself. */
+export function describeError(error: unknown): string {
+  const { name, message, statusCode, code } = (error ?? {}) as Record<string, unknown>;
+  const details = [name, statusCode ?? code, name === "Error" && message];
+  return [errorKind(error), ...details].filter(Boolean).join(" ");
+}
 
 export async function runAnswer<TOOLS extends ToolSet>(
   stream: AsyncIterable<TextStreamPart<TOOLS>>,
   streamer: Pick<TeamsStreamer, "update" | "finish">,
   store: (answer: string) => Promise<void>,
 ): Promise<void> {
+  let full = "";
+  let problem: string | null;
   try {
-    let full = "";
+    let reason: string | undefined;
+    // Most errors and every abort arrive as parts, and the stream then ends normally.
     for await (const part of stream) {
       if (part.type === "text-delta") {
         full += part.text;
         await streamer.update(full);
       } else if (part.type === "error") {
-        throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        throw part.error;
+      } else if (part.type === "abort") {
+        throw new AgentTimeoutError("the run reached its time limit");
+      } else if (part.type === "finish") {
+        reason = part.finishReason;
       }
     }
-    const finalText = stripChartFences(full);
-    await streamer.finish(finalText);
-    await store(finalText);
+    problem = finishMessage(reason);
   } catch (e) {
-    console.error("agent run failed:", e);
-    await streamer
-      .finish("Something went wrong running the agent. The details are in the server logs.")
-      .catch((err) => console.error("error reply failed:", err));
+    console.error("agent run failed:", describeError(e));
+    problem = userMessageFor(e);
   }
+
+  // The sentence follows the text so far, because Teams refuses a stream that
+  // no longer contains the text it already shows.
+  const answer = stripChartFences(problem ? `${full}\n\n${problem}` : full);
+  try {
+    await streamer.finish(answer);
+  } catch (e) {
+    console.error("teams reply failed:", describeError(e));
+    await streamer.finish(userMessageFor(e));
+    return;
+  }
+  if (!problem && answer) await store(answer);
 }

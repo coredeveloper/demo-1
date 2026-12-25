@@ -1,58 +1,77 @@
 /*
- * Outbound auth for Bot Connector replies.
+ * Outbound auth for Bot Connector replies — without a client secret.
  *
- * Single-tenant bots (the Teams CLI / Developer Portal default) MUST request
- * tokens from the tenant-specific endpoint — the common botframework.com
- * endpoint yields tokens the Connector rejects with 401. Token is cached in
- * module scope for the instance's lifetime (expiry-aware).
+ * The app's managed identity gets a token for the token exchange audience.
+ * That token is the client assertion of the bot's app registration, which
+ * trusts this identity (federated credential). BOT_CLIENT_SECRET is only a
+ * fallback.
  *
- * Returns null under TEAMS_SKIP_AUTH=1 so local Agents Playground runs need
- * no credentials (the Playground's local Connector accepts anonymous posts).
+ * Single-tenant bots MUST request tokens from the tenant-specific endpoint —
+ * the common botframework.com endpoint yields tokens the Connector rejects
+ * with 401.
  */
+import {
+  ClientAssertionCredential,
+  ClientSecretCredential,
+  type TokenCredential,
+} from "@azure/identity";
+import { tokenFor } from "@/lib/azure-credential";
 
-import { teamsSkipAuth } from "./skip-auth";
+const EXCHANGE_SCOPE = "api://AzureADTokenExchange/.default";
+const CONNECTOR_SCOPE = "https://api.botframework.com/.default";
+const FAILURE_PAUSE_MS = 60_000;
 
 export function botConfigured(): boolean {
-  return Boolean(
-    process.env.BOT_CLIENT_ID && process.env.BOT_CLIENT_SECRET && process.env.BOT_TENANT_ID,
-  );
+  const { BOT_CLIENT_ID, BOT_TENANT_ID, BOT_CLIENT_SECRET, AZURE_CLIENT_ID } = process.env;
+  return Boolean(BOT_CLIENT_ID && BOT_TENANT_ID && (AZURE_CLIENT_ID || BOT_CLIENT_SECRET));
 }
 
-let cached: { token: string; expiresAt: number } | null = null;
+function botCredential(): TokenCredential {
+  const { BOT_CLIENT_ID, BOT_TENANT_ID, BOT_CLIENT_SECRET } = process.env;
+  if (!BOT_CLIENT_ID || !BOT_TENANT_ID) throw new Error("BOT_CLIENT_ID or BOT_TENANT_ID is not set");
+  return BOT_CLIENT_SECRET
+    ? new ClientSecretCredential(BOT_TENANT_ID, BOT_CLIENT_ID, BOT_CLIENT_SECRET)
+    : new ClientAssertionCredential(BOT_TENANT_ID, BOT_CLIENT_ID, () => tokenFor(EXCHANGE_SCOPE));
+}
 
-export async function connectorToken(): Promise<string | null> {
-  if (teamsSkipAuth()) return null;
-
-  if (cached && Date.now() < cached.expiresAt - 60_000) return cached.token;
-
-  const tenantId = process.env.BOT_TENANT_ID;
-  const clientId = process.env.BOT_CLIENT_ID;
-  const clientSecret = process.env.BOT_CLIENT_SECRET;
-  if (!tenantId || !clientId || !clientSecret) {
-    throw new Error("BOT_TENANT_ID / BOT_CLIENT_ID / BOT_CLIENT_SECRET are not all set");
+/** Names, status and codes only: the full reply names the tenant, the app and the identity. */
+function describeSignInError(error: unknown): string {
+  const found = new Set<unknown>();
+  let next = error;
+  for (let depth = 0; next && depth < 5; depth++) {
+    const { name, message, status, errorCode, code, cause } = next as Record<string, unknown>;
+    const entraCode = String(message).match(/AADSTS\d+/)?.[0];
+    for (const detail of [name, status, errorCode, code, entraCode]) if (detail) found.add(detail);
+    next = cause;
   }
+  return [...found].join(", ");
+}
 
-  const res = await fetch(
-    `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "client_credentials",
-        client_id: clientId,
-        client_secret: clientSecret,
-        scope: "https://api.botframework.com/.default",
-      }),
-    },
-  );
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`connector token request failed (${res.status}): ${detail.slice(0, 300)}`);
+let credential: TokenCredential | undefined;
+let pending: Promise<string> | undefined;
+let failure: { error: Error; until: number } | undefined;
+
+async function requestToken(): Promise<string> {
+  try {
+    credential ??= botCredential();
+    // The credential keeps the token until shortly before it expires.
+    const result = await credential.getToken(CONNECTOR_SCOPE);
+    if (!result?.token) throw new Error("no token returned");
+    failure = undefined;
+    return result.token;
+  } catch (e) {
+    const error = new Error(`connector token request failed (${describeSignInError(e)})`);
+    console.error(error.message);
+    failure = { error, until: Date.now() + FAILURE_PAUSE_MS };
+    throw error;
   }
-  const json = (await res.json()) as { access_token: string; expires_in: number };
-  cached = {
-    token: json.access_token,
-    expiresAt: Date.now() + json.expires_in * 1000,
-  };
-  return cached.token;
+}
+
+/** Repeats a failure for 60 seconds, because everyone can call GET /api/messages. */
+export async function connectorToken(): Promise<string> {
+  if (failure && Date.now() < failure.until) throw failure.error;
+  pending ??= requestToken().finally(() => {
+    pending = undefined;
+  });
+  return pending;
 }

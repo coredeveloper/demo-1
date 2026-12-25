@@ -231,7 +231,7 @@ async function checkSignIn() {
     const first = logs.length;
     const attempt = () => quietly(() => connectorToken().then(() => "a token", (e: Error) => e.message));
     const reason = await attempt();
-    assert.match(String(reason), /401.*invalid_client.*AADSTS700213/);
+    for (const code of [/401/, /invalid_client/, /AADSTS700213/]) assert.match(String(reason), code);
     await attempt();
     await atTime(59_000, attempt);
     assert.equal(signIns.length, 1, "requests within 60 seconds");
@@ -430,8 +430,6 @@ function fakeNetwork(keys: Keys) {
 }
 
 async function checkEndpoint(keys: Keys) {
-  fakeNetwork(keys);
-
   const tasks: (() => Promise<void>)[] = [];
   fakeModule("next/server", {
     ...load("next/server"),
@@ -563,6 +561,12 @@ async function checkEndpoint(keys: Keys) {
     assert.equal(expired.finals.length, 1);
     assert.match(expired.finals[0], /isn't valid anymore/);
   });
+  await check("the bot greets once when it is added", async () => {
+    const added = { type: "conversationUpdate", membersAdded: [{ id: "28:test-bot" }] };
+    const { status, scheduled, finals } = await send(message("", added));
+    assert.deepEqual([status, scheduled, finals.length], [200, 1, 1]);
+    assert.match(finals[0], /Insight Assistant/);
+  });
   await check("message 21 of one user is refused with a sentence, other users are not", async () => {
     const from = (aadObjectId: string) => message("", { from: { id: "29:other", name: NAME, aadObjectId } });
     const [welcome] = (await send(from(OTHER))).finals;
@@ -603,6 +607,7 @@ async function main() {
   process.env.BOT_TENANT_ID = TENANT;
   process.env.AZURE_CLIENT_ID = OTHER;
   const keys = await testKeys();
+  fakeNetwork(keys);
   fakeEntra();
   await checkValidation(keys);
   await checkSignIn();
