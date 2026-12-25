@@ -487,12 +487,9 @@ export function newestFirst(surveys: Survey[]): Survey[] {
 let builtOn = "";
 let current: Survey[] = [];
 
-/** The same list, newest first, and replaced together with it. RecentSurveys on the start page reads it. */
-export let SURVEYS_BY_DATE_DESC: Survey[] = [];
-
 /**
  * The surveys of the current day. Code on the server uses this list, because the
- * server runs for days. A new day makes new lists and never changes an old one,
+ * server runs for days. A new day makes a new list and never changes an old one,
  * so a question that is still running keeps its data.
  */
 export function currentSurveys(): Survey[] {
@@ -500,7 +497,6 @@ export function currentSurveys(): Survey[] {
   const day = now.toDateString(); // local time, like the dates of the surveys
   if (day !== builtOn) {
     current = buildSurveys(now);
-    SURVEYS_BY_DATE_DESC = newestFirst(current);
     builtOn = day;
   }
   return current;
@@ -508,6 +504,7 @@ export function currentSurveys(): Survey[] {
 
 /** The surveys of the day on which this file was loaded, for pages that run in the browser. */
 export const SURVEYS: Survey[] = currentSurveys();
+export const SURVEYS_BY_DATE_DESC: Survey[] = newestFirst(SURVEYS);
 
 export function getFacility(id: string): Facility | undefined {
   return FACILITIES.find((f) => f.id === id);

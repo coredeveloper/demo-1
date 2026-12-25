@@ -51,17 +51,21 @@ function ftagForCategory(category: string): string | undefined {
   return FTAGS.find((f) => f.category.toLowerCase() === c)?.code;
 }
 
+/** The public endpoint passes on any JSON. A field that is not a text counts as missing. */
+const textOf = (value: unknown) => (typeof value === "string" ? value : undefined);
+
 export function draftPoc(body: PocDraftRequest): PocDraftResult {
-  let ftag = body.ftag?.trim().toUpperCase();
-  if (!ftag && body.category) ftag = ftagForCategory(body.category);
+  const category = textOf(body.category);
+  const surveyId = textOf(body.surveyId);
+  let ftag = textOf(body.ftag)?.trim().toUpperCase();
+  if (!ftag && category) ftag = ftagForCategory(category);
 
   // Enrich from a real survey when an id is supplied (facility + grade + severity).
-  let facility = body.facility ?? null;
+  let facility = textOf(body.facility) ?? null;
   let severity: string | null = null;
   let grade: string | null = null;
-  // The public endpoint passes on any JSON.
-  if (typeof body.surveyId === "string") {
-    const survey = getSurvey(body.surveyId);
+  if (surveyId) {
+    const survey = getSurvey(surveyId);
     if (survey) {
       facility = getFacility(survey.facilityId)?.name ?? facility;
       const d = ftag

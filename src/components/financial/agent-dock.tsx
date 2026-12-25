@@ -271,12 +271,14 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
     const check = async () => {
       try {
         const res = await fetch("/api/pair", { headers: { "x-web-id": webId } });
-        const json = (await res.json()) as { paired: boolean; teamsName?: string };
+        const json = (await res.json()) as { paired?: boolean; teamsName?: string };
         if (!stop && json.paired) {
           setPaired(json.teamsName ?? "Teams");
           // A linked browser asked for this code to link again, so it still needs it.
           if (!paired) setCode(null);
         }
+        // The Teams chat is linked to another browser now. An error reply has no `paired`.
+        if (!stop && json.paired === false) setPaired(null);
       } catch {
         /* transient */
       }

@@ -287,20 +287,36 @@ export async function resolvePairCode(code: string): Promise<string | null> {
   return entry.value.webId;
 }
 
-/** Throws when the pairing was not stored. */
+/**
+ * Throws when the pairing was not stored. The link is written last, so a
+ * refused write never leaves a new link that the user was not told about.
+ */
 export async function savePairing(
   teamsUserId: string,
   webId: string,
   teamsName?: string,
 ): Promise<void> {
   const pairedAt = Date.now();
+  let earlier = null as TeamsMapping | null;
   const stored =
-    (await updateJson<TeamsMapping>(hashed("map", teamsUserId), () => ({ webId, pairedAt }))) &&
     (await updateJson<WebPairInfo>(hashed("rmap", webId), () => ({
       teamsName: teamsName ?? "Teams user",
       pairedAt,
-    })));
+    }))) &&
+    (await updateJson<TeamsMapping>(hashed("map", teamsUserId), (link) => {
+      // After a lost answer this is the new link itself, so keep the one before it.
+      if (link?.webId !== webId) earlier = link;
+      return { webId, pairedAt };
+    }));
   if (!stored) throw new Error("the pairing was not stored");
+  if (earlier) await removeLabel(earlier);
+}
+
+/** The browser of this link is not linked any more, unless another Teams user paired it later. */
+async function removeLabel(link: TeamsMapping): Promise<void> {
+  const path = hashed("rmap", link.webId);
+  const label = await readJson<WebPairInfo>(path);
+  if (label.state === "ok" && label.value.pairedAt === link.pairedAt) await deleteJson(path, label.etag);
 }
 
 /** What the dock shows once its browser id has been paired from Teams. */

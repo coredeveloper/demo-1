@@ -729,7 +729,7 @@ async function checkWindow() {
 
   await check("the window removes the label when the server says that there is no link", () => {
     const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
-    assert.ok(dock.includes("if (json.paired === false) setPaired(null);"));
+    assert.ok(dock.includes("json.paired === false) setPaired(null);"));
   });
 }
 

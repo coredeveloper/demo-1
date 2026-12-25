@@ -1,11 +1,11 @@
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
-import { SURVEYS_BY_DATE_DESC, getFacility } from "@/lib/mock-data";
+import { currentSurveys, getFacility, newestFirst } from "@/lib/mock-data";
 import { SeverityBadge } from "./severity-badge";
 import { formatDate, formatRelative, daysUntil, cn } from "@/lib/utils";
 
 export function RecentSurveys() {
-  const recent = SURVEYS_BY_DATE_DESC.slice(0, 6);
+  const recent = newestFirst(currentSurveys()).slice(0, 6);
 
   return (
     <section className="ph-card overflow-hidden">
