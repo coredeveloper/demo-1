@@ -14,6 +14,7 @@ import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import { mock } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { Chat } from "@ai-sdk/react";
 import { ManagedIdentityCredential } from "@azure/identity";
 import { DefaultChatTransport, type UIMessage } from "ai";
@@ -146,19 +147,23 @@ const refusal = (code: string) =>
     { status: 400 },
   );
 
-type Ending = "complete" | "cut" | "failed" | "filtered";
+type Ending = "complete" | "late" | "cut" | "failed" | "filtered";
 /** For the next model request only. */
 let ending: Ending = "complete";
+/** Exists while a late answer waits for it. */
+let finishLate: (() => void) | undefined;
 
 const newestAnswer = () => `Answer number ${modelRequests.length}.`;
 
 globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
   modelRequests.push(JSON.parse(String(init?.body)));
   const current = ending;
+  const answer = newestAnswer();
   ending = "complete";
   if (current === "filtered") return refusal("content_filter");
   if (current === "failed") return refusal("invalid_prompt");
-  return modelAnswer(newestAnswer(), current === "cut");
+  if (current === "late") await new Promise<void>((resolve) => (finishLate = resolve));
+  return modelAnswer(answer, current === "cut");
 }) as typeof fetch;
 
 /** What the model got, without the system prompt. */
@@ -241,7 +246,10 @@ type Step = { on: "web" | "Teams"; question: string; ends: Ending } | "reload";
 const web = (question: string, ends: Ending = "complete"): Step => ({ on: "web", question, ends });
 const teams = (question: string): Step => ({ on: "Teams", question, ends: "complete" });
 
-/** After these steps, the next model request must have everything in the order in which it happened. */
+/**
+ * After these steps, the next model request must have every question in the order
+ * in which it was asked, with its answer behind it. A late answer ends after all steps.
+ */
 async function play(steps: Step[]) {
   const thread = `web-${randomUUID()}`;
   let chat = openWindow(thread);
@@ -253,6 +261,7 @@ async function play(steps: Step[]) {
   };
 
   const happened: Message[] = [];
+  let late: Promise<void> | undefined;
   for (const step of steps) {
     tenSecondsLater();
     if (step === "reload") {
@@ -260,6 +269,11 @@ async function play(steps: Step[]) {
     } else if (step.on === "Teams") {
       await storeFromTeams(thread, inTeams(step.question));
       happened.push(...inTeams(step.question));
+    } else if (step.ends === "late") {
+      ending = step.ends;
+      late = send(step.question);
+      while (!finishLate) await nextTurn();
+      happened.push(["user", step.question], ["assistant", newestAnswer()]);
     } else {
       ending = step.ends;
       await send(step.question);
@@ -268,6 +282,10 @@ async function play(steps: Step[]) {
       if (step.ends !== "failed") happened.push(["assistant", newestAnswer()]);
     }
   }
+  tenSecondsLater();
+  finishLate?.();
+  finishLate = undefined;
+  await late;
   tenSecondsLater();
   await send(FOLLOW_UP[1]);
   assert.equal(chat.status, "ready");
@@ -280,76 +298,94 @@ const CHATS = 3_000;
 let seed = 7;
 const random = () => (seed = (seed * 48_271) % 2_147_483_647) / 2_147_483_647;
 
-/** `sentAt` and `storedAt` are times of the server. */
-type Item = Pick<StoredMsg, "role" | "text" | "surface"> & { id: string; sentAt: number; storedAt: number };
+/** One question with its answer. All times are times of the server. */
+type Exchange = Pick<StoredMsg, "surface"> & {
+  id: string;
+  question: string;
+  answer: string;
+  /** What the window has of the answer. */
+  shown: string;
+  sentAt: number;
+  receivedAt: number;
+  /** When the answer ended and was stored. Infinity: never. */
+  storedAt: number;
+};
 
-/** What joinChats makes of a random chat, and all that is stored or in the window, as it happened. */
+/**
+ * What joinChats makes of a random chat, and all that is stored or in the window,
+ * in the order in which it was asked. Answers can overlap: Teams takes several
+ * questions at the same time, and a window that is opened again does not wait for
+ * the answer to an old question.
+ */
 function randomChat(): { got: string; want: string } {
-  const [reloads, inTeamsToo, fails] = [0.1 * random(), 0.7 * random(), 0.4 * random()];
+  const [reloads, inTeamsToo, breaks] = [0.2 * random(), 0.7 * random(), 0.4 * random()];
   const clockError = (random() - 0.5) * 2 * 3_600_000;
   let time = 1_766_620_800_000;
-  const happened: Item[] = [];
-  let stored: Item[] = [];
-  let shown: Item[] = []; // in the window
+  let freeAt = 0; // until then the window waits for an answer
+  const happened: Exchange[] = [];
+  let inWindow: Exchange[] = [];
 
-  const ask = (surface: Item["surface"], hasAnswer: boolean): Item[] => {
+  const ask = (surface: Exchange["surface"]): Exchange => {
     const n = happened.length;
-    const sentAt = time;
-    time += 1_000 + 40_000 * random();
-    const common = { surface, sentAt, storedAt: time };
-    const text = random() < 0.5 ? `Suggestion ${Math.floor(3 * random())}?` : `Question ${n}?`;
-    const items: Item[] = [{ role: "user", text, id: `question-${n}`, ...common }];
-    if (hasAnswer) {
-      const answer = random() < 0.3 ? "The same answer." : `Answer ${n}.`;
-      items.push({ role: "assistant", text: answer, id: `answer-${n}`, ...common });
-    }
-    happened.push(...items);
-    return items;
+    const isWhole = surface === "teams" || random() >= breaks;
+    const endsAt = time + 1_000 + 60_000 * random();
+    const answer = random() < 0.3 ? "The same answer." : `Answer ${n}.`;
+    if (surface === "web") freeAt = isWhole ? endsAt : time + (endsAt - time) * random();
+    const exchange = {
+      surface,
+      id: `question-${n}`,
+      question: random() < 0.5 ? `Suggestion ${Math.floor(3 * random())}?` : `Question ${n}?`,
+      answer,
+      shown: isWhole ? answer : random() < 0.5 ? "Half an" : "",
+      sentAt: time,
+      receivedAt: time + 900 * random(), // the way to the server
+      storedAt: isWhole || random() < 0.5 ? endsAt : Infinity, // the server can finish what the window lost
+    };
+    happened.push(exchange);
+    return exchange;
   };
 
   for (let steps = 1 + Math.floor(30 * random()); steps > 0; steps--) {
-    time += 1_000 + 60_000 * random();
+    time += 1_000 + 30_000 * random();
     const kind = random();
     if (kind < reloads) {
-      shown = [];
+      inWindow = [];
+      freeAt = 0;
     } else if (kind < reloads + inTeamsToo) {
-      stored = [...stored, ...ask("teams", true)].slice(-20);
-    } else if (random() < fails) {
-      shown.push(...ask("web", random() < 0.5)); // half an answer or none, so it is not stored
+      ask("teams");
     } else {
-      const items = ask("web", true);
-      shown.push(...items);
-      stored = [...stored, ...items].slice(-20);
+      time = Math.max(time, freeAt);
+      inWindow.push(ask("web"));
     }
   }
-  time += 1_000;
-  const [question] = ask("web", false);
-  const sent = [...shown, question].slice(-20);
-  while (sent[0].role === "assistant") sent.shift();
+  time = Math.max(time, freeAt) + 1_000;
+  const stored = happened.filter(({ storedAt }) => storedAt <= time).slice(-10);
+  const newest = Object.assign(ask("web"), { shown: "" });
+
+  const messages = [...inWindow, newest].flatMap((exchange) => {
+    const { id, question, shown, sentAt } = exchange;
+    const part = (text: string) => ({ parts: [{ type: "text", text }] });
+    return [
+      { exchange, role: "user", id, metadata: { at: sentAt + clockError }, ...part(question) },
+      ...(shown ? [{ exchange, role: "assistant", id: `answer-${id}`, ...part(shown) }] : []),
+    ];
+  });
+  const sent = messages.slice(-20).flatMap(({ exchange, role }) => (role === "user" ? [exchange] : []));
 
   const joined = joinChats(
-    stored.map(({ role, text, surface, storedAt, id }) => ({
-      role,
-      text,
-      surface,
-      at: storedAt,
-      ...(role === "user" && surface === "web" && { id }),
-    })),
-    cleanMessages(
-      [...shown, question].map(({ role, text, id, sentAt }) => ({
-        id,
-        role,
-        parts: [{ type: "text", text }],
-        ...(role === "user" && { metadata: { at: sentAt + clockError } }),
-      })),
-    ),
-    question.sentAt + 900 * random(), // the way to the server
+    stored.flatMap(({ surface, id, question, answer, receivedAt: at }): StoredMsg[] => [
+      { role: "user", text: question, surface, at, ...(surface === "web" && { id }) },
+      { role: "assistant", text: answer, surface, at },
+    ]),
+    cleanMessages(messages),
+    newest.receivedAt,
   );
-  const seen = new Set([...stored, ...sent]);
-  return {
-    got: joined.map(textOf).join(" | "),
-    want: happened.flatMap((item) => (seen.has(item) ? [item.text] : [])).join(" | "),
+  const textsOf = (exchange: Exchange) => {
+    if (stored.includes(exchange)) return [exchange.question, exchange.answer];
+    if (!sent.includes(exchange)) return [];
+    return exchange.shown ? [exchange.question, exchange.shown] : [exchange.question];
   };
+  return { got: joined.map(textOf).join(" | "), want: happened.flatMap(textsOf).join(" | ") };
 }
 
 async function main() {
@@ -409,10 +445,15 @@ async function main() {
       "in an empty window, a cut answer stays behind the full thread",
       [...tenTimes((n) => web(`Old ${n}?`)), "reload", web("Cut?", "cut")],
     ],
+    [
+      "an old answer that ends after a newer one stays before it",
+      [web("Old?", "late"), "reload", web("New?")],
+    ],
+    ["an answer that ends after newer messages from Teams stays before them", [web("Old?", "late"), teams("New?")]],
   ];
   for (const [name, steps] of chats) await check(name, () => play(steps));
 
-  await check(`${CHATS} random chats: everything is in the order in which it happened`, async () => {
+  await check(`${CHATS} random chats with answers that overlap: every question is in the order in which it was asked`, async () => {
     const startedAt = performance.now();
     const wrong = Array.from({ length: CHATS }, randomChat).filter(({ got, want }) => got !== want);
     const seconds = (performance.now() - startedAt) / 1000;

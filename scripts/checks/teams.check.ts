@@ -462,7 +462,7 @@ async function checkEndpoint(keys: Keys) {
     },
   });
 
-  const stored: { role: string; text: string }[] = [];
+  const stored: { role: string; text: string; at: number }[] = [];
   const earlier = [
     { role: "user", text: "Which surveys are open?", surface: "teams", at: 1 },
     { role: "assistant", text: "Two surveys.", surface: "teams", at: 2 },
@@ -586,6 +586,23 @@ async function checkEndpoint(keys: Keys) {
   await check("loading and storing use the resolved thread", async () => {
     await send(message(QUESTION));
     assert.deepEqual({ loadedFrom, storedIn }, { loadedFrom: ["teams-thread"], storedIn: ["teams-thread"] });
+  });
+  await check("question and answer are stored with the time of the question", async () => {
+    const realNow = Date.now;
+    const now = realNow();
+    Date.now = () => now;
+    agentStream = async function* () {
+      yield text("Answer");
+      Date.now = () => now + 60_000;
+      yield finish("stop");
+    };
+    try {
+      await send(message(QUESTION));
+    } finally {
+      Date.now = realNow;
+      agentStream = fullAnswer;
+    }
+    assert.deepEqual(stored.map(({ at }) => at - now), [0, 0]);
   });
   await check("a refusal by Teams is logged with its status and code only", async () => {
     const details = `User ${USER} is not in ${TENANT}`;

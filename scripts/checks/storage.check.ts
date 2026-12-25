@@ -261,6 +261,16 @@ async function memoryChecks(where: string, settings: Record<string, string>) {
     assert.deepEqual(await texts(newThread()), []);
   });
 
+  await check(`${where}: a late answer gets the place of its question, or none in a full thread`, settings, async () => {
+    const key = newThread();
+    for (const at of [1, 3, 2]) await appendThread(key, [msg(`q${at}`, at)]);
+    assert.deepEqual(await texts(key), ["q1", "q2", "q3"]);
+    for (let at = 4; at <= 20; at++) await appendThread(key, [msg(`q${at}`, at)]);
+    await appendThread(key, [msg("q0", 0)]);
+    const kept = await texts(key);
+    assert.deepEqual([kept.length, kept[0], kept[19]], [20, "q1", "q20"]);
+  });
+
   await check(`${where}: two uses of one code at the same time give one web ID`, settings, async () => {
     const { code, ttlSeconds } = await createPairCode("web-id-1");
     assert.match(code, /^[A-Z2-9]{6}$/);
