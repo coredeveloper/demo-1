@@ -17,14 +17,16 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import type { UIMessage } from "ai";
 import { Check, ExternalLink, Link2, Send, Sparkles, X } from "lucide-react";
+import { userMessageFor } from "@/lib/agent/errors";
+import { isWebId, shownError } from "@/lib/agent/web-input";
 import { cn } from "@/lib/utils";
 import { ChartBlock, parseChartSpec } from "./chart-block";
 import { useFinPersona } from "./persona-provider";
 
 const WEB_ID_KEY = "ph-web-user";
 
-const TEAMS_DEEP_LINK =
-  "https://teams.microsoft.com/l/app/703068f7-78d7-473f-b034-77372733f29a?installAppPackage=true&appTenantId=ba03bbbe-35f5-4256-bef1-449f583b3311";
+// Empty while the Teams app has no install link, then the button is hidden.
+const TEAMS_INSTALL_URL = process.env.NEXT_PUBLIC_TEAMS_INSTALL_URL;
 
 const SEED =
   "I'm the PruittHealth AI Insight Assistant. I answer from the platform's finance and survey data and cite every source — or I refuse if I can't ground the answer. Same brain as the Teams bot — pair the two and this conversation continues there.";
@@ -48,7 +50,7 @@ function useWebId(): string | null {
   useEffect(() => {
     try {
       let id = window.localStorage.getItem(WEB_ID_KEY);
-      if (!id) {
+      if (!isWebId(id)) {
         id = crypto.randomUUID();
         window.localStorage.setItem(WEB_ID_KEY, id);
       }
@@ -82,7 +84,7 @@ function Dock({ webId }: { webId: string }) {
       }),
     [webId],
   );
-  const { messages, sendMessage, status } = useChat({ transport });
+  const { messages, sendMessage, status, error } = useChat({ transport });
   const busy = status === "submitted" || status === "streaming";
 
   const mode = MODE_BY_PATH.find(([p]) => path.startsWith(p))?.[1] ?? persona.mode;
@@ -158,15 +160,17 @@ function Dock({ webId }: { webId: string }) {
               Source-grounded · cite-or-refuse · audit-logged
             </div>
           </div>
-          <a
-            href={TEAMS_DEEP_LINK}
-            target="_blank"
-            rel="noreferrer"
-            title="Open the bot in Microsoft Teams"
-            className="inline-flex items-center gap-1 rounded-md border border-ph-gray-200 px-2 py-1 text-[10.5px] font-medium text-ph-gray-700 hover:border-ph-primary hover:text-ph-primary"
-          >
-            Teams <ExternalLink className="h-3 w-3" />
-          </a>
+          {TEAMS_INSTALL_URL && (
+            <a
+              href={TEAMS_INSTALL_URL}
+              target="_blank"
+              rel="noreferrer"
+              title="Open the bot in Microsoft Teams"
+              className="inline-flex items-center gap-1 rounded-md border border-ph-gray-200 px-2 py-1 text-[10.5px] font-medium text-ph-gray-700 hover:border-ph-primary hover:text-ph-primary"
+            >
+              Teams <ExternalLink className="h-3 w-3" />
+            </a>
+          )}
           <button
             type="button"
             onClick={() => setOpen(false)}
@@ -194,7 +198,8 @@ function Dock({ webId }: { webId: string }) {
           {status === "error" && (
             <AssistantBubble>
               <span className="text-ph-burgundy">
-                Something went wrong reaching the agent — try again. Details are in the server logs.
+                {/* A text of the server is a plain Error. Others come from the browser or the SDK. */}
+                {error?.name === "Error" ? shownError(error.message) : userMessageFor(error)}
               </span>
             </AssistantBubble>
           )}
@@ -263,7 +268,7 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
     let stop = false;
     const check = async () => {
       try {
-        const res = await fetch(`/api/pair?webId=${encodeURIComponent(webId)}`);
+        const res = await fetch("/api/pair", { headers: { "x-web-id": webId } });
         const json = (await res.json()) as { paired: boolean; teamsName?: string };
         if (!stop && json.paired) {
           setPaired(json.teamsName ?? "Teams");

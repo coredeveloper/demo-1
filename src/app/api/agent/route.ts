@@ -7,67 +7,34 @@
  * two surfaces share one conversation (see src/lib/agent/memory.ts).
  *
  * Abuse guards (this is a public endpoint driving a paid model):
- * - client-supplied system messages are dropped (the system prompt is ours);
- * - gateway user attribution derives from the caller's IP, not the body;
- * - a small per-IP, per-instance rate limit caps drive-by spend;
+ * - only role and text of the client's messages are used, never its system
+ *   messages, tool results or provider data;
+ * - only `web-<uuid>` is a thread key, so no Teams conversation can be opened;
+ * - a request limit per address, checked before the body is read;
  * - if AGENT_API_KEY is set, a matching bearer token is required (off by
- *   default so the open demo keeps working). The Gateway spend cap is the
- *   backstop for everything else.
+ *   default so the open demo keeps working). The daily limit for model requests
+ *   and the cost limit of the gateway are the backstop for everything else.
  */
-import { createHash } from "node:crypto";
-import { createAgentUIStreamResponse, type UIMessage } from "ai";
+import { createAgentUIStream, createUIMessageStreamResponse, type UIMessageChunk } from "ai";
 import { NextResponse } from "next/server";
 import { buildAgent } from "@/lib/agent/agent";
+import { userMessageFor } from "@/lib/agent/errors";
 import { appendThread, loadThread } from "@/lib/agent/memory";
+import {
+  cleanMessages,
+  cutText,
+  isWebThreadKey,
+  textMessage,
+  textOf,
+  withClearErrors,
+} from "@/lib/agent/web-input";
+import { clientIp, userTag } from "@/lib/client-ip";
+import { rateLimited } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
-export const maxDuration = 120;
 
 const RATE_LIMIT = { windowMs: 10 * 60_000, max: 30 };
-const hits = new Map<string, { count: number; resetAt: number }>();
-
-function rateLimited(key: string): boolean {
-  const now = Date.now();
-  const entry = hits.get(key);
-  if (!entry || now > entry.resetAt) {
-    hits.set(key, { count: 1, resetAt: now + RATE_LIMIT.windowMs });
-    return false;
-  }
-  entry.count += 1;
-  return entry.count > RATE_LIMIT.max;
-}
-
-type LooseMessage =
-  | UIMessage
-  | { role: "user" | "assistant"; content: string };
-
-function toUIMessages(messages: LooseMessage[]): UIMessage[] {
-  return messages
-    .filter((m) => m.role === "user" || m.role === "assistant")
-    .map((m, i) => {
-      if ("parts" in m && Array.isArray(m.parts)) return m as UIMessage;
-      const { role, content } = m as { role: UIMessage["role"]; content: string };
-      return {
-        id: `m-${i}`,
-        role,
-        parts: [{ type: "text", text: String(content ?? "") }],
-      } as UIMessage;
-    });
-}
-
-function textOf(m: UIMessage): string {
-  return m.parts
-    .filter((p): p is { type: "text"; text: string } => p.type === "text")
-    .map((p) => p.text)
-    .join("")
-    .trim();
-}
-
-/** Only conversational thread keys the demo knows about are accepted. */
-function sanitizeThreadKey(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  return /^[a-zA-Z0-9_-]{3,64}$/.test(raw) ? raw : null;
-}
+const RUN_LIMIT_MS = 120_000;
 
 export async function POST(req: Request) {
   if (process.env.AGENT_API_KEY) {
@@ -76,64 +43,76 @@ export async function POST(req: Request) {
     }
   }
 
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "local";
-  if (rateLimited(ip)) {
+  const ip = clientIp(req);
+  if (rateLimited("agent", ip, RATE_LIMIT.max, RATE_LIMIT.windowMs)) {
     return NextResponse.json(
       { error: "Rate limit exceeded — try again in a few minutes." },
       { status: 429 },
     );
   }
 
-  let body: { messages?: LooseMessage[]; threadKey?: unknown } | null = null;
+  let body: { messages?: unknown; threadKey?: unknown } | null = null;
   try {
     body = await req.json();
   } catch {
     /* handled below */
   }
-  const clientMessages = body && Array.isArray(body.messages) ? toUIMessages(body.messages) : [];
-  if (clientMessages.length === 0) {
+  const clientMessages = cleanMessages(body?.messages);
+  const question = clientMessages.at(-1);
+  // After an assistant message the SDK would continue, and we would store, a text of the client.
+  if (question?.role !== "user") {
     return NextResponse.json(
       { error: 'POST { messages: [{ role: "user", content: "..." }], threadKey? }' },
       { status: 400 },
     );
   }
+  const threadKey = body?.threadKey;
+  if (threadKey !== undefined && !isWebThreadKey(threadKey)) {
+    return NextResponse.json({ error: "threadKey must be web-<uuid>" }, { status: 400 });
+  }
 
   // Cross-surface memory: prepend the stored thread (minus turns the client
   // already carries) so a conversation started in Teams continues here.
-  const threadKey = sanitizeThreadKey(body?.threadKey);
-  let uiMessages = clientMessages;
-  if (threadKey) {
-    const stored = await loadThread(threadKey);
-    const clientTexts = new Set(clientMessages.map(textOf));
-    const history = stored
-      .filter((m) => !clientTexts.has(m.text.trim()))
-      .map(
-        (m, i) =>
-          ({
-            id: `h-${i}`,
-            role: m.role,
-            parts: [{ type: "text", text: m.text }],
-          }) as UIMessage,
-      );
-    uiMessages = [...history, ...clientMessages];
-  }
+  const stored = threadKey ? await loadThread(threadKey) : [];
+  const clientTexts = new Set(clientMessages.map(textOf));
+  const history = stored
+    .filter((m) => !clientTexts.has(cutText(m.text)))
+    .map((m, i) => textMessage(`h-${i}`, m.role, m.text));
 
-  // Attribution key the client can't spoof by rotating a body field.
-  const userKey = "web-" + createHash("sha256").update(ip).digest("hex").slice(0, 16);
-  const lastUserText = textOf(clientMessages[clientMessages.length - 1]);
+  let failed = false;
+  const run = async (): Promise<ReadableStream<UIMessageChunk>> =>
+    createAgentUIStream({
+      agent: buildAgent("web", userTag(ip)),
+      uiMessages: [...history, ...clientMessages],
+      abortSignal: req.signal,
+      timeout: RUN_LIMIT_MS,
+      sendReasoning: false,
+      onError: userMessageFor,
+      // Sees every part. onEnd does not tell that there was an error, and one
+      // bad piece in the middle can still be followed by a normal finish.
+      messageMetadata: ({ part }) => {
+        if (part.type === "error") failed = true;
+        return undefined;
+      },
+      onEnd: async ({ isAborted, finishReason, responseMessage }) => {
+        const answer = textOf(responseMessage);
+        if (!threadKey || failed || isAborted || finishReason !== "stop" || !answer) return;
+        const now = Date.now();
+        await appendThread(threadKey, [
+          { role: "user", text: textOf(question), surface: "web", at: now },
+          { role: "assistant", text: answer, surface: "web", at: now },
+        ]);
+      },
+    });
 
-  return createAgentUIStreamResponse({
-    agent: buildAgent("web", userKey),
-    uiMessages,
-    onFinish: async ({ responseMessage }) => {
-      if (!threadKey) return;
-      const answer = textOf(responseMessage as UIMessage);
-      const now = Date.now();
-      await appendThread(threadKey, [
-        { role: "user", text: lastUserText, surface: "web", at: now },
-        { role: "assistant", text: answer, surface: "web", at: now },
-      ]);
-    },
+  const answer = await run().catch((error) => {
+    console.error("web answer could not start:", error instanceof Error ? error.message : typeof error);
+    return new ReadableStream<UIMessageChunk>({ start: (controller) => controller.error(error) });
+  });
+  return createUIMessageStreamResponse({
+    stream: withClearErrors(answer),
+    // no-transform keeps proxies and the compression of Next.js from holding pieces back.
+    headers: { "cache-control": "no-cache, no-transform" },
   });
 }
 
