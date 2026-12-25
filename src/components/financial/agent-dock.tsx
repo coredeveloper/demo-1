@@ -387,7 +387,7 @@ function MessageView({ message }: { message: UIMessage }) {
 }
 
 /** Splits ```chart fences out of the text; fences → recharts, rest → md-lite. */
-function RichText({ text }: { text: string }) {
+export function RichText({ text }: { text: string }) {
   const segments = useMemo(() => {
     const out: ({ kind: "text"; value: string } | { kind: "chart"; value: string })[] = [];
     const re = /```chart\s*([\s\S]*?)```/g;

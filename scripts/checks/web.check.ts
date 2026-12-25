@@ -111,8 +111,10 @@ const fakes: Record<string, object> = {
       if (!pairingWorks) throw new Error("secret-detail");
       return { code: "ABC234", ttlSeconds: 600 };
     },
-    getPairInfoForWeb: async (webId: string) =>
-      webId === WEB_ID ? { teamsName: "Test user", pairedAt: PAIRED_AT } : null,
+    getPairInfoForWeb: async (webId: string) => {
+      if (!pairingWorks) throw new Error("secret-detail");
+      return webId === WEB_ID ? { teamsName: "Test user", pairedAt: PAIRED_AT } : null;
+    },
   },
 };
 
@@ -1068,6 +1070,20 @@ async function checkPairing() {
     assert.deepEqual(await other.json(), { paired: false });
     assert.equal((await state(undefined, `?webId=${WEB_ID}`)).status, 400);
     assert.equal((await state("teams-anything")).status, 400);
+  });
+
+  await check("a pairing state that cannot be read gives 503, and the window keeps its link and its code", async () => {
+    pairingWorks = false;
+    const res = await pairRoute
+      .GET(new Request("https://demo.example/api/pair", { headers: { "x-web-id": WEB_ID } }))
+      .catch(() => Response.json({}, { status: 500 }));
+    pairingWorks = true;
+    assert.equal(res.status, 503);
+    const answer = await res.json();
+    assert.deepEqual(Object.keys(answer), ["error"]);
+    assert.doesNotMatch(answer.error, /secret-detail/);
+    const before: Pairing = { link: { teamsName: "Test user", pairedAt: PAIRED_AT }, code: "ABC234" };
+    assert.deepEqual(pairingAfter(before, answer), before);
   });
 }
 

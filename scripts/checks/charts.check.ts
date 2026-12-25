@@ -1,15 +1,18 @@
 /*
- * Checks for the charts in the chat window: every bar is there and has its name,
- * and the other axis has numbers. Run with:
+ * Checks for the answers in the chat window. Charts: every bar is there and has
+ * its name, and the other axis has numbers. Text: lists, and what is shown while
+ * a chart is built. Run with:
  *   pnpm exec tsx scripts/checks/charts.check.ts
  * Exits 1 when a check fails. Without a browser all texts have the size 0, so
  * this does not see texts that are cut or lie on top of each other.
  */
 import assert from "node:assert/strict";
-import { Children, cloneElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { Children, cloneElement, createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ResponsiveContainer } from "recharts";
+import { RichText } from "../../src/components/financial/agent-dock";
 import { ChartBlock, type ChartSpec } from "../../src/components/financial/chart-block";
+import data from "../../src/lib/financial-data.json";
 
 let failures = 0;
 function check(name: string, run: () => void) {
@@ -77,6 +80,56 @@ for (const type of ["bar", "horizontalBar"] as const) {
     });
   });
 }
+
+/* ── names of locations ────────────────────────────────────────────── */
+
+const LOCATIONS = [...new Set(Object.values(data.facilities).map(({ name }) => name))];
+const locationsOf = (line: string) => LOCATIONS.filter((name) => name.startsWith(`PruittHealth ${line} —`)).slice(0, 5);
+const GROUPS: [name: string, locations: string[]][] = [
+  ["five Hospice locations", locationsOf("Hospice")],
+  ["five Home Health locations", locationsOf("Home Health")],
+  ["eight mixed locations", LOCATIONS.filter((_, i) => i % 20 === 0)],
+];
+
+for (const type of ["bar", "horizontalBar"] as const) {
+  const shownNames = (labels: string[]) =>
+    draw({ type, labels, datasets: [{ label: "Value", data: labels.map((_, i) => i + 1) }] }).texts.filter((text) =>
+      Number.isNaN(Number(text)),
+    );
+
+  for (const [group, locations] of GROUPS) {
+    check(`${type}: ${group} have different names, without the company in front`, () => {
+      const shown = shownNames(locations);
+      assert.equal(new Set(shown).size, group.startsWith("five") ? 5 : 8, `the names are ${shown.join(" | ")}`);
+      shown.forEach((name, i) => {
+        // Only names under bars are cut.
+        const end = type === "bar" ? name.replace(/…$/, "") : `${name} [Illustrative]`;
+        assert.ok(!name.includes("PruittHealth") && locations[i].includes(` ${end}`), `${locations[i]} is ${name}`);
+      });
+    });
+  }
+
+  check(`${type}: a name that is not a location keeps the company`, () => {
+    const cut = type === "bar" ? "PruittHealth aver…" : "PruittHealth average";
+    assert.deepEqual(shownNames(["PruittHealth", "PruittHealth average"]), ["PruittHealth", cut]);
+  });
+}
+
+/* ── text ──────────────────────────────────────────────────────────── */
+
+const rich = (text: string) => renderToStaticMarkup(createElement(RichText, { text }));
+
+check("the text while a chart is built is in italics and shows no marks", () => {
+  assert.equal(rich('```chart\n{"type":"bar","la'), "<p><em>▤ building chart…</em></p>");
+});
+
+check("bullets have no empty line behind them, a paragraph after the list has one before it", () => {
+  const bullet = (text: string) => `<span class='block pl-3'>• ${text}</span>`;
+  assert.equal(
+    rich("Two points:\n- One\n- Two\n\nA paragraph."),
+    `<p>Two points:<br/>${bullet("One")}${bullet("Two")}<br/>A paragraph.</p>`,
+  );
+});
 
 console.log(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);

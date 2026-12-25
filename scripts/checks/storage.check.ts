@@ -39,6 +39,8 @@ let requests: string[] = [];
 let etagCount = 0;
 let losePutAnswer = false;
 let refusePuts = 0;
+/** So many writes are stored, but never answered. */
+let silentPuts = 0;
 /** Requests of these kinds get no access, for example "PUT rmap". */
 let refusedKinds: string[] = [];
 
@@ -105,6 +107,10 @@ const server = http.createServer(async (req, res) => {
   if (!ifMatch && file) return refuse(409, "BlobAlreadyExists");
   if (ifMatch && file?.etag !== ifMatch) return refuse(412, "ConditionNotMet");
   const { etag } = store(path, JSON.parse(body));
+  if (silentPuts > 0) {
+    silentPuts--;
+    return void requests.push(`${kind} stored, silent`);
+  }
   if (losePutAnswer) {
     losePutAnswer = false;
     requests.push(`${kind} lost`);
@@ -149,6 +155,7 @@ async function check(name: string, settings: Record<string, string>, run: () => 
   meeting = undefined;
   losePutAnswer = false;
   refusePuts = 0;
+  silentPuts = 0;
   refusedKinds = [];
   try {
     await run();
@@ -391,10 +398,15 @@ async function failureChecks() {
       await assert.rejects(createPairCode("web-id-4"));
       await assert.rejects(savePairing("teams-user", "web-id-4"));
       assert.equal(await resolvePairCode("ABCDEF"), null);
-      assert.equal(await getPairInfoForWeb("web-id-4"), null);
       assert.equal(await resolveTeamsThreadKey("teams-user"), "teams-teams-user");
     });
     assert.equal(count("PUT map 201"), 0);
+  });
+
+  await check("a label that cannot be read is an error, not a browser without a link", AZURE, async () => {
+    await savePairing("teams-user", "web-id-9");
+    mode = "down";
+    await errorLines(() => assert.rejects(getPairInfoForWeb("web-id-9")));
   });
 
   await check("a pairing that is reported as failed leaves the old link", AZURE, async () => {
@@ -426,6 +438,20 @@ async function failureChecks() {
     }
     assert.equal(count("PUT rmap lost"), 1);
     mock.timers.setTime(day);
+  });
+
+  await check("a write of a label that is stored but not answered leaves the label as it was", AZURE, async () => {
+    await savePairing("user-a", "web-id-11", "User A");
+    const label = await getPairInfoForWeb("web-id-11");
+    mock.timers.setTime(Date.now() + 1_000);
+    silentPuts = 2;
+    await errorLines(() =>
+      Promise.all(["web-id-10", "web-id-11"].map((webId) => assert.rejects(savePairing("user-b", webId, "User B")))),
+    );
+    mock.timers.setTime(day);
+    assert.equal(count("PUT rmap stored, silent"), 2, "both new labels must have been written");
+    assert.equal(await getPairInfoForWeb("web-id-10"), null, "a browser that had no label");
+    assert.deepEqual(await getPairInfoForWeb("web-id-11"), label, "a browser that had one");
   });
 
   await check("a label that cannot be put back changes nothing for the caller", AZURE, async () => {

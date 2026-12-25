@@ -58,7 +58,7 @@ ManagedIdentityCredential.prototype.getToken = signIn;
 /** The clock of the server only moves when a check moves it, so the order of all times is known. */
 let now = Date.UTC(2030, 0, 15, 12);
 mock.timers.enable({ apis: ["Date"], now });
-const tenSecondsLater = () => mock.timers.setTime((now += 10_000));
+const later = (seconds: number) => mock.timers.setTime((now += seconds * 1_000));
 
 /* ── storage ───────────────────────────────────────────────────────── */
 
@@ -228,6 +228,9 @@ const inTeams = (question: string): Message[] => [["user", question], ["assistan
 
 /* ── a chat with the real browser client, shared with Teams ────────── */
 
+/** How long a request from the window is on its way. */
+let requestSeconds = 0;
+
 const openWindow = (threadKey: string) =>
   new Chat<UIMessage>({
     transport: new DefaultChatTransport({
@@ -235,6 +238,7 @@ const openWindow = (threadKey: string) =>
       body: { threadKey },
       prepareSendMessagesRequest: chatRequest,
       fetch: (url, init) => {
+        later(requestSeconds);
         const headers = new Headers(init?.headers);
         headers.set("x-forwarded-for", freshAddress());
         return POST(new Request(url, { ...init, headers }));
@@ -249,8 +253,10 @@ const teams = (question: string): Step => ({ on: "Teams", question, ends: "compl
 /**
  * After these steps, the next model request must have every question in the order
  * in which it was asked, with its answer behind it. A late answer ends after all steps.
+ * `pause` is the time before each step, `lastRequest` how long the next request
+ * is on its way, both in seconds.
  */
-async function play(steps: Step[]) {
+async function play(steps: Step[], { pause = 10, lastRequest = 0 } = {}) {
   const thread = `web-${randomUUID()}`;
   let chat = openWindow(thread);
   const send = (text: string) => {
@@ -263,7 +269,7 @@ async function play(steps: Step[]) {
   const happened: Message[] = [];
   let late: Promise<void> | undefined;
   for (const step of steps) {
-    tenSecondsLater();
+    later(pause);
     if (step === "reload") {
       chat = openWindow(thread);
     } else if (step.on === "Teams") {
@@ -282,12 +288,14 @@ async function play(steps: Step[]) {
       if (step.ends !== "failed") happened.push(["assistant", newestAnswer()]);
     }
   }
-  tenSecondsLater();
+  later(pause);
   finishLate?.();
   finishLate = undefined;
   await late;
-  tenSecondsLater();
+  later(pause);
+  requestSeconds = lastRequest;
   await send(FOLLOW_UP[1]);
+  requestSeconds = 0;
   assert.equal(chat.status, "ready");
   assert.deepEqual(conversation(modelRequests.at(-1)!), [...happened, FOLLOW_UP]);
 }
@@ -295,6 +303,7 @@ async function play(steps: Step[]) {
 /* ── random chats, only joinChats ──────────────────────────────────── */
 
 const CHATS = 3_000;
+const QUICK_MS = 900;
 let seed = 7;
 const random = () => (seed = (seed * 48_271) % 2_147_483_647) / 2_147_483_647;
 
@@ -328,7 +337,11 @@ function randomChat(): { got: string; want: string } {
   const ask = (surface: Exchange["surface"]): Exchange => {
     const n = happened.length;
     const isWhole = surface === "teams" || random() >= breaks;
-    const endsAt = time + 1_000 + 60_000 * random();
+    const sentAt = time;
+    // The way to the server. Nothing else happens while a slow request is on it.
+    const receivedAt = sentAt + (surface === "web" && random() < 0.2 ? 10_000 : QUICK_MS) * random();
+    if (surface === "web") time = receivedAt;
+    const endsAt = receivedAt + 1_000 + 60_000 * random();
     const answer = random() < 0.3 ? "The same answer." : `Answer ${n}.`;
     if (surface === "web") freeAt = isWhole ? endsAt : time + (endsAt - time) * random();
     const exchange = {
@@ -337,8 +350,8 @@ function randomChat(): { got: string; want: string } {
       question: random() < 0.5 ? `Suggestion ${Math.floor(3 * random())}?` : `Question ${n}?`,
       answer,
       shown: isWhole ? answer : random() < 0.5 ? "Half an" : "",
-      sentAt: time,
-      receivedAt: time + 900 * random(), // the way to the server
+      sentAt,
+      receivedAt,
       storedAt: isWhole || random() < 0.5 ? endsAt : Infinity, // the server can finish what the window lost
     };
     happened.push(exchange);
@@ -371,6 +384,10 @@ function randomChat(): { got: string; want: string } {
     ];
   });
   const sent = messages.slice(-20).flatMap(({ exchange, role }) => (role === "user" ? [exchange] : []));
+
+  // The clock of the browser is only known when one of the requests was quick.
+  const isQuick = (e: Exchange) => stored.includes(e) && e.receivedAt - e.sentAt < QUICK_MS;
+  if (!sent.some(isQuick)) newest.receivedAt = newest.sentAt + QUICK_MS * random();
 
   const joined = joinChats(
     stored.flatMap(({ surface, id, question, answer, receivedAt: at }): StoredMsg[] => [
@@ -453,7 +470,11 @@ async function main() {
   ];
   for (const [name, steps] of chats) await check(name, () => play(steps));
 
-  await check(`${CHATS} random chats with answers that overlap: every question is in the order in which it was asked`, async () => {
+  await check("a failed question stays before the next one, also when the request after them needs 5 seconds", () =>
+    play([web("Failed?", "failed"), web("Next?")], { pause: 2, lastRequest: 5 }),
+  );
+
+  await check(`${CHATS} random chats with slow requests and answers that overlap: every question is in the order in which it was asked`, async () => {
     const startedAt = performance.now();
     const wrong = Array.from({ length: CHATS }, randomChat).filter(({ got, want }) => got !== want);
     const seconds = (performance.now() - startedAt) / 1000;
