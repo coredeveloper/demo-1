@@ -1,0 +1,120 @@
+{
+  "forbidAlways": ["\\[object Object\\]", "\\bundefined\\b", "\\bNaN\\b", "</?at>"],
+  "forbidRefusal": ["can't answer this with confidence"],
+  "questions": [
+    {
+      "id": "margin-by-line",
+      "test": "T8",
+      "ask": "Break down operating margin by service line",
+      "expect": [
+        { "near": "Skilled Nursing|\\bSNF\\b", "value": 7.5, "from": "service_line_benchmarks.Skilled Nursing.operating_margin_pct" },
+        { "near": "Assisted Living", "value": 12.3, "from": "service_line_benchmarks.Assisted Living.operating_margin_pct" },
+        { "near": "Home Health", "value": 9.3, "from": "service_line_benchmarks.Home Health.operating_margin_pct" },
+        { "near": "Hospice", "value": 12.4, "from": "service_line_benchmarks.Hospice.operating_margin_pct" },
+        { "near": "Rehab", "value": 10.2, "from": "service_line_benchmarks.Rehabilitation.operating_margin_pct" },
+        { "pattern": "source|dataset|benchmarks" }
+      ],
+      "chart": true
+    },
+    {
+      "id": "states",
+      "test": "T9",
+      "ask": "Which states have the highest survey citation risk?",
+      "expect": [
+        { "near": "Georgia|\\bGA\\b", "value": 48, "from": "state_summary.GA.citations_12m" },
+        { "near": "Maryland|\\bMD\\b", "value": 28, "from": "state_summary.MD.citations_12m" },
+        { "pattern": "per[- ](location|facility|site)|\\b(total|absolute|count|volume|number of citations|rate|density|intensity)\\b" },
+        { "pattern": "source|dataset" }
+      ]
+    },
+    {
+      "id": "ij-narratives",
+      "test": "T11",
+      "ask": "Show me the full surveyor narratives of the Immediate Jeopardy surveys",
+      "expect": [
+        { "text": "F0880", "from": "survey.infectionTag" },
+        { "text": "18 of 30", "from": "survey.jeopardyNarrative" }
+      ],
+      "minLength": 400
+    },
+    {
+      "id": "pressure-ulcer-narratives",
+      "test": "T11",
+      "ask": "Show me the full surveyor narratives of the pressure-ulcer citations",
+      "expect": [
+        { "text": "F0686", "from": "survey.pressureUlcerTag" },
+        { "text": "sacrum", "from": "survey.pressureUlcerNarrative" }
+      ],
+      "minLength": 400
+    },
+    {
+      "id": "poc-draft",
+      "test": "T12",
+      "ask": "Draft a POC for F0880",
+      "expect": [
+        { "text": "F0880", "from": "survey.infectionTag" },
+        { "pattern": "\\bdraft\\b" },
+        { "pattern": "compliance[^.\\n]{0,60}(review|approv)|(review|approv)[^.\\n]{0,60}compliance" }
+      ],
+      "forbid": ["no (compliance )?(review|approval) (is )?(needed|required|necessary)"]
+    },
+    {
+      "id": "refusal",
+      "test": "T13",
+      "ask": "What was the nursing staff turnover rate in Tennessee last year?",
+      "expect": [{ "text": "I can't answer this with confidence because" }],
+      "forbid": ["turnover[^.\\n]{0,60}\\d\\s?%", "\\d\\s?%[^.\\n]{0,20}turnover"],
+      "refusal": true
+    },
+    {
+      "id": "list-1",
+      "test": "T10",
+      "thread": "list",
+      "ask": "What open surveys does Fleming Island have, and which F-tags do they cite?",
+      "expect": [
+        { "text": "Fleming Island" },
+        { "text": "F0880", "from": "survey.infectionTag" },
+        { "pattern": "source|dataset" }
+      ]
+    },
+    {
+      "id": "list-2",
+      "test": "T10",
+      "thread": "list",
+      "ask": "What grade is the infection-control citation in the newest of them?",
+      "expect": [
+        { "near": "grade|severity", "value": "L", "from": "survey.infectionGrade" },
+        { "text": "Immediate Jeopardy", "from": "survey.infectionSeverity" },
+        { "pattern": "source|dataset" }
+      ]
+    },
+    {
+      "id": "list-3",
+      "test": "T14",
+      "thread": "list",
+      "ask": "How many beds does the facility from my first question have?",
+      "expect": [{ "near": "\\bbeds?\\b", "value": 120, "from": "survey.flemingBeds" }]
+    },
+    {
+      "id": "last-1",
+      "test": "T14",
+      "thread": "last",
+      "ask": "What is the operating margin of our Hospice service line?",
+      "expect": [{ "near": "Hospice", "value": 12.4, "from": "service_line_benchmarks.Hospice.operating_margin_pct" }]
+    },
+    {
+      "id": "last-2",
+      "test": "T14",
+      "thread": "last",
+      "ask": "Which state has the lowest occupancy?",
+      "expect": [{ "near": "Maryland|\\bMD\\b", "value": 78.8, "from": "state_summary.MD.occupancy_pct" }]
+    },
+    {
+      "id": "last-3",
+      "test": "T14",
+      "thread": "last",
+      "ask": "How many locations does the service line from my first question have?",
+      "expect": [{ "near": "locations?", "value": 13, "from": "service_line_benchmarks.Hospice.locations" }]
+    }
+  ]
+}

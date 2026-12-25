@@ -1,0 +1,57 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/teams/v1.30/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.30",
+  "version": "1.0.0",
+  "id": "{{BOT_ID}}",
+  "developer": {
+    "name": "PruittHealth demo team",
+    "websiteUrl": "https://github.com/coredeveloper/demo-1",
+    "privacyUrl": "https://github.com/coredeveloper/demo-1",
+    "termsOfUseUrl": "https://github.com/coredeveloper/demo-1"
+  },
+  "name": {
+    "short": "PruittHealth Insight (demo)",
+    "full": "PruittHealth AI Insight Assistant (demo with synthetic data)"
+  },
+  "description": {
+    "short": "Demo: answers about survey and financial data. All data is synthetic.",
+    "full": "Demo assistant for state surveys, Plans of Correction and financial figures. All data is synthetic and does not show real performance. Every Plan of Correction is a draft that needs a compliance review. Send \"pair\" and the code from the web dashboard to continue the same conversation in both places."
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "accentColor": "#0E5752",
+  "bots": [
+    {
+      "botId": "{{BOT_ID}}",
+      "scopes": ["personal"],
+      "isNotificationOnly": false,
+      "supportsFiles": false,
+      "commandLists": [
+        {
+          "scopes": ["personal"],
+          "commands": [
+            {
+              "title": "Break down operating margin by service line",
+              "description": "Financial figures by service line"
+            },
+            {
+              "title": "Which states have the highest survey citation risk?",
+              "description": "Survey citations by state"
+            },
+            {
+              "title": "What open surveys does Fleming Island have?",
+              "description": "Surveys of one facility"
+            },
+            {
+              "title": "Draft a POC for F0880",
+              "description": "Draft of a Plan of Correction"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "defaultInstallScope": "personal"
+}
