@@ -7,17 +7,20 @@
  *   audience the bot's Microsoft App ID (BOT_CLIENT_ID)
  *   signing  JWKS advertised by login.botframework.com's OpenID config
  *   claim    serviceurl must equal the activity's serviceUrl
+ *   channel  msteams only, and the signing key must be endorsed for it
+ *   tenant   BOT_TENANT_ID only
  *
- * TEAMS_SKIP_AUTH=1 bypasses validation for local Agents Playground testing
- * (the Playground sends unauthenticated requests by design). Never set it on
- * a deployed environment.
+ * The activity itself is not signed. Issuer, audience and signature show that
+ * the Bot Connector sent it to this bot, serviceurl and endorsement tie it to
+ * Teams. The tenant is what Teams reports, no claim repeats it.
  */
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createRemoteJWKSet, jwtVerify, type JSONWebKeySet, type JWTVerifyGetKey } from "jose";
 
 const OPENID_CONFIG_URL =
   "https://login.botframework.com/v1/.well-known/openidconfiguration";
 const FALLBACK_JWKS_URL = "https://login.botframework.com/v1/.well-known/keys";
 const ISSUER = "https://api.botframework.com";
+const CHANNEL = "msteams";
 
 let jwks: ReturnType<typeof createRemoteJWKSet> | null = null;
 
@@ -39,14 +42,28 @@ async function getJwks() {
 
 const normalizeUrl = (u: string) => u.replace(/\/+$/, "").toLowerCase();
 
+/** Every Bot Framework key lists the channels whose activities it may sign. */
+function endorsedForTeams(keys: JWTVerifyGetKey, kid: string | undefined): boolean {
+  const { jwks: read } = keys as { jwks?: () => JSONWebKeySet | undefined };
+  const key = read?.()?.keys.find((k) => k.kid === kid) as { endorsements?: string[] } | undefined;
+  return key?.endorsements?.includes(CHANNEL) ?? false;
+}
+
 export type ValidationResult = { ok: true } | { ok: false; reason: string };
 
 export async function validateTeamsRequest(
   authHeader: string | null,
-  activity: { serviceUrl?: string },
+  activity: {
+    serviceUrl?: string;
+    channelId?: string;
+    channelData?: { tenant?: { id?: string } };
+    conversation?: { tenantId?: string };
+  },
+  keys?: JWTVerifyGetKey,
 ): Promise<ValidationResult> {
-  if (!process.env.BOT_CLIENT_ID) {
-    return { ok: false, reason: "BOT_CLIENT_ID is not configured" };
+  const { BOT_CLIENT_ID, BOT_TENANT_ID } = process.env;
+  if (!BOT_CLIENT_ID || !BOT_TENANT_ID) {
+    return { ok: false, reason: "BOT_CLIENT_ID or BOT_TENANT_ID is not configured" };
   }
   if (!authHeader?.startsWith("Bearer ")) {
     return { ok: false, reason: "missing bearer token" };
@@ -54,9 +71,10 @@ export async function validateTeamsRequest(
   const token = authHeader.slice("Bearer ".length).trim();
 
   try {
-    const { payload } = await jwtVerify(token, await getJwks(), {
+    const keySet = keys ?? (await getJwks());
+    const { payload, protectedHeader } = await jwtVerify(token, keySet, {
       issuer: ISSUER,
-      audience: process.env.BOT_CLIENT_ID,
+      audience: BOT_CLIENT_ID,
       algorithms: ["RS256"],
       clockTolerance: 300,
     });
@@ -72,6 +90,19 @@ export async function validateTeamsRequest(
     }
     if (normalizeUrl(claimUrl) !== normalizeUrl(activity.serviceUrl)) {
       return { ok: false, reason: "serviceUrl claim mismatch" };
+    }
+
+    if (activity.channelId !== CHANNEL) {
+      return { ok: false, reason: "wrong channel" };
+    }
+    if (!endorsedForTeams(keySet, protectedHeader.kid)) {
+      return { ok: false, reason: "signing key is not endorsed for the channel" };
+    }
+    // Teams sends the tenant in one or both places. All that are there must match.
+    const tenants = [activity.channelData?.tenant?.id, activity.conversation?.tenantId].filter(Boolean);
+    const expected = BOT_TENANT_ID.toLowerCase();
+    if (!tenants.length || tenants.some((id) => id?.toLowerCase() !== expected)) {
+      return { ok: false, reason: "wrong or missing tenant" };
     }
     return { ok: true };
   } catch (e) {

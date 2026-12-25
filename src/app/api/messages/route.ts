@@ -3,17 +3,13 @@
  *
  * Registered as the bot's messaging endpoint. Teams delivers activities here;
  * we validate the Bot Framework JWT, ack with 200 immediately (Teams times out
- * at ~10–15 s), and run the agent in the background via waitUntil(), replying
- * through the Bot Connector REST API — streamed in 1:1 chats.
+ * at ~10–15 s), and run the agent in after(), replying through the Bot
+ * Connector REST API — streamed in 1:1 chats.
  *
- * Config: BOT_CLIENT_ID / BOT_CLIENT_SECRET / BOT_TENANT_ID (from
- * `teams app create`). Until they're set, the route answers 200/not-configured
- * so bot registration against this URL succeeds before the env is wired.
- * TEAMS_SKIP_AUTH=1 = local Agents Playground mode (no JWT, no outbound auth);
- * refused on deployed environments — see src/lib/teams/skip-auth.ts.
+ * Config: BOT_CLIENT_ID and BOT_TENANT_ID, and AZURE_CLIENT_ID for the bot's
+ * own sign-in (see src/lib/teams/token.ts). Until they're set, POST answers 503.
  */
-import { NextResponse } from "next/server";
-import { waitUntil } from "@vercel/functions";
+import { after, NextResponse } from "next/server";
 import { buildAgent } from "@/lib/agent/agent";
 import {
   appendThread,
@@ -23,18 +19,27 @@ import {
   savePairing,
   toModelMessages,
 } from "@/lib/agent/memory";
+import { userTag } from "@/lib/client-ip";
+import { rateLimited } from "@/lib/rate-limit";
+import { sendActivity, TeamsStreamer } from "@/lib/teams/connector";
+import { describeError, runAnswer } from "@/lib/teams/run";
+import { botConfigured, connectorToken } from "@/lib/teams/token";
 import { validateTeamsRequest } from "@/lib/teams/validate";
-import { teamsSkipAuth } from "@/lib/teams/skip-auth";
-import { sendActivity, stripChartFences, TeamsStreamer } from "@/lib/teams/connector";
 
 export const runtime = "nodejs";
-export const maxDuration = 300;
+export const dynamic = "force-dynamic";
+
+// On a restart the server waits for after(), but App Service stops it after
+// 120 seconds. The rest is for the final message.
+const RUN_LIMIT_MS = 110_000;
 
 type TeamsActivity = {
   type?: string;
   text?: string;
   serviceUrl?: string;
-  conversation?: { id?: string; conversationType?: string };
+  channelId?: string;
+  channelData?: { tenant?: { id?: string } };
+  conversation?: { id?: string; conversationType?: string; tenantId?: string };
   from?: { id?: string; name?: string; aadObjectId?: string };
   recipient?: { id?: string; name?: string };
   membersAdded?: { id?: string }[];
@@ -72,12 +77,23 @@ function cleanText(activity: TeamsActivity): string {
     .trim();
 }
 
-function runInBackground(work: Promise<unknown>) {
-  const guarded = work.catch((e) => console.error("teams background task failed:", e));
+/** Starts after the response. Must be called while the request is handled. */
+function runInBackground(work: () => Promise<unknown>) {
+  after(() => work().catch((e) => console.error("teams background task failed:", describeError(e))));
+}
+
+/** Links this Teams user to the browser that shows the code. Returns the reply. */
+async function pair(code: string, userId: string, name?: string): Promise<string> {
   try {
-    waitUntil(guarded);
-  } catch {
-    /* local dev without the Vercel request context — let it run detached */
+    const webId = await resolvePairCode(code);
+    if (!webId) {
+      return "That pairing code isn't valid anymore — codes are single-use and expire after 10 minutes. Generate a fresh one from the dashboard's assistant and try again.";
+    }
+    await savePairing(userId, webId, name);
+    return "✅ **Linked.** Your web dashboard chat and this Teams chat are now one conversation — ask here, continue there, and back.";
+  } catch (e) {
+    console.error("teams pairing failed:", describeError(e));
+    return "The link could not be saved, so your web and Teams chats are still separate. Generate a fresh code from the dashboard's assistant and try again.";
   }
 }
 
@@ -88,11 +104,15 @@ async function handleMessage(activity: TeamsActivity) {
 
   const personal = activity.conversation?.conversationType === "personal";
   const streamer = new TeamsStreamer(serviceUrl, conversationId, personal);
-  const text = cleanText(activity);
-  // Surfaced in Vercel function logs so DEMO_USER_AAD_ID can be configured
-  // for cross-surface thread joining (see src/lib/agent/memory.ts).
-  console.log("teams sender:", activity.from?.name ?? "?", "aadObjectId:", activity.from?.aadObjectId ?? "(none)");
+  const userId = activity.from?.aadObjectId ?? activity.from?.id ?? "anonymous";
+  if (rateLimited("teams", userId, 20, 10 * 60_000)) {
+    await streamer.finish(
+      "You have sent many messages in a short time, so please try again in about ten minutes.",
+    );
+    return;
+  }
 
+  const text = cleanText(activity);
   if (!text) {
     // Card submits and attachment-only posts arrive with empty text — don't
     // greet them with the welcome blurb.
@@ -110,91 +130,50 @@ async function handleMessage(activity: TeamsActivity) {
   // web-dock browser so both surfaces share one conversation thread.
   const pairMatch = text.match(/^pair\s+([a-zA-Z0-9]{6})$/i);
   if (pairMatch) {
-    const webId = await resolvePairCode(pairMatch[1]);
-    if (!webId) {
-      await streamer.finish(
-        "That pairing code isn't valid anymore — codes are single-use and expire after 10 minutes. Generate a fresh one from the dashboard's assistant and try again.",
-      );
-      return;
-    }
-    await savePairing(
-      activity.from?.aadObjectId ?? activity.from?.id ?? "anonymous",
-      webId,
-      activity.from?.name,
-    );
-    await streamer.finish(
-      "✅ **Linked.** Your web dashboard chat and this Teams chat are now one conversation — ask here, continue there, and back.",
-    );
+    await streamer.finish(await pair(pairMatch[1], userId, activity.from?.name));
     return;
   }
 
-  try {
-    const agent = buildAgent("teams", activity.from?.aadObjectId ?? activity.from?.id);
+  // A generator, so that a failure before the stream starts gets the same reply.
+  let threadKey = "";
+  async function* answerParts() {
+    const abortSignal = AbortSignal.timeout(RUN_LIMIT_MS);
+    const agent = buildAgent("teams", userTag(userId));
 
     // Cross-surface memory: the paired web thread when one exists, else this
     // Teams user's own thread — context is split per user.
-    const threadKey = await resolveTeamsThreadKey(
-      activity.from?.aadObjectId,
-      activity.from?.id,
-    );
+    threadKey = await resolveTeamsThreadKey(activity.from?.aadObjectId, activity.from?.id);
     const history = await loadThread(threadKey);
     const result = await agent.stream({
       messages: [...toModelMessages(history), { role: "user", content: text }],
+      abortSignal,
     });
-
-    // Iterate fullStream, not textStream: model/gateway errors arrive as
-    // {type:'error'} parts and never reject the stream — textStream would
-    // just end silently with an empty answer.
-    let full = "";
-    for await (const part of result.fullStream) {
-      if (part.type === "text-delta") {
-        full += part.text;
-        await streamer.update(full);
-      } else if (part.type === "error") {
-        throw part.error instanceof Error ? part.error : new Error(String(part.error));
-      }
-    }
-    const finalText = stripChartFences(full);
-    await streamer.finish(finalText);
-    const now = Date.now();
-    await appendThread(threadKey, [
-      { role: "user", text, surface: "teams", at: now },
-      { role: "assistant", text: finalText, surface: "teams", at: now },
-    ]);
-  } catch (e) {
-    console.error("agent run failed:", e);
-    // Generic reply — full detail stays in the server logs (Vercel → Functions).
-    await streamer
-      .finish("Something went wrong running the agent. The details are in the server logs.")
-      .catch((err) => console.error("error reply failed:", err));
+    yield* result.fullStream;
   }
+  await runAnswer(answerParts(), streamer, (answer) => {
+    const now = Date.now();
+    return appendThread(threadKey, [
+      { role: "user", text, surface: "teams", at: now },
+      { role: "assistant", text: answer, surface: "teams", at: now },
+    ]);
+  });
 }
 
 export async function POST(req: Request) {
-  let activity: TeamsActivity;
-  try {
-    activity = (await req.json()) as TeamsActivity;
-  } catch {
+  const activity = (await req.json().catch(() => null)) as TeamsActivity | null;
+  if (typeof activity !== "object" || activity === null) {
     return new Response("invalid activity payload", { status: 400 });
   }
 
-  if (!teamsSkipAuth()) {
-    if (!process.env.BOT_CLIENT_ID || !process.env.BOT_CLIENT_SECRET || !process.env.BOT_TENANT_ID) {
-      // Pre-registration stub: succeed so `teams app create` can target this
-      // URL before the BOT_* env vars exist. No processing happens.
-      return NextResponse.json({
-        status: "bot-not-configured",
-        note: "Set BOT_CLIENT_ID, BOT_CLIENT_SECRET, BOT_TENANT_ID on Vercel and redeploy.",
-      });
-    }
-    const verdict = await validateTeamsRequest(req.headers.get("authorization"), activity);
-    if (!verdict.ok) {
-      return new Response(`unauthorized: ${verdict.reason}`, { status: 401 });
-    }
+  if (!botConfigured()) return new Response("bot not configured", { status: 503 });
+  const verdict = await validateTeamsRequest(req.headers.get("authorization"), activity);
+  if (!verdict.ok) {
+    console.warn("teams request refused:", verdict.reason);
+    return new Response("unauthorized", { status: 401 });
   }
 
   if (activity.type === "message") {
-    runInBackground(handleMessage(activity));
+    runInBackground(() => handleMessage(activity));
     return new Response(null, { status: 200 });
   }
 
@@ -204,11 +183,10 @@ export async function POST(req: Request) {
     activity.serviceUrl &&
     activity.conversation?.id
   ) {
-    runInBackground(
-      sendActivity(activity.serviceUrl, activity.conversation.id, {
-        type: "message",
-        text: WELCOME,
-      }),
+    const { serviceUrl } = activity;
+    const conversationId = activity.conversation.id;
+    runInBackground(() =>
+      sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME }),
     );
     return new Response(null, { status: 200 });
   }
@@ -217,12 +195,17 @@ export async function POST(req: Request) {
   return new Response(null, { status: 200 });
 }
 
-export function GET() {
+export async function GET() {
+  const configured = botConfigured();
+  const outboundAuth = configured
+    ? await connectorToken().then(
+        () => "ok",
+        () => "failed",
+      )
+    : "not-configured";
   return NextResponse.json({
     endpoint: "Microsoft Teams bot messaging endpoint",
-    configured: Boolean(
-      process.env.BOT_CLIENT_ID && process.env.BOT_CLIENT_SECRET && process.env.BOT_TENANT_ID,
-    ),
-    register: 'teams app create --name "PruittHealth Agent" --endpoint https://<host>/api/messages',
+    configured,
+    outboundAuth,
   });
 }

@@ -3,11 +3,11 @@
  *
  * Replies are separate outbound POSTs to the activity's serviceUrl (never the
  * HTTP response body), which is what lets /api/messages ack within Teams'
- * 10–15 s window and keep working via waitUntil().
+ * 10–15 s window and keep working in after().
  *
  * Streaming (GA, 1:1 personal chats only): `typing` activities carrying
  * streaminfo entities with cumulative text, ≥1 s apart, closed by a final
- * `message` activity — hard cap 2 minutes end-to-end. Channels fall back to a
+ * `message` activity — hard cap 10 minutes end-to-end. Channels fall back to a
  * single plain message.
  */
 import { connectorToken } from "./token";
@@ -29,7 +29,7 @@ export async function sendActivity(
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(activity),
   });
@@ -97,7 +97,7 @@ export class TeamsStreamer {
   /**
    * Send the final message. The stream-closing post shares the ~1 rps
    * streaming throttle, so wait out the remaining window first; if it still
-   * fails (429 race, expired stream past the 2-minute cap), the full text is
+   * fails (429 race, expired stream past the time cap), the full text is
    * re-sent as a plain message so the answer is never lost.
    */
   async finish(finalText: string): Promise<void> {
