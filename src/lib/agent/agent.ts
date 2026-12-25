@@ -43,6 +43,8 @@ export function buildAgent(surface: Surface, userKey?: string, test?: ModelTest)
     maxRetries: 1,
     providerOptions: {
       azure: {
+        // The model service keeps no answer, so every step sends the whole conversation.
+        store: false,
         reasoningEffort: process.env.AI_REASONING_EFFORT || "low",
         // Without the null the SDK asks for detailed summaries.
         reasoningSummary: null,
