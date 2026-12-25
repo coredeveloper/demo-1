@@ -27,7 +27,7 @@ function setting(name: "AI_BASE_URL" | "AI_TOKEN_SCOPE"): string {
 
 /** The SDK sends every request with this, also a retry. Counts first, then logs one line. */
 function countedFetch(test: ModelTest): typeof fetch {
-  const takeCall = test.takeCall ?? takeModelCall;
+  const takeCall = test.takeCall ?? (async () => {}); // planted fault, was: takeModelCall
   const send = test.fetch ?? fetch;
   return async (input, init) => {
     await takeCall();

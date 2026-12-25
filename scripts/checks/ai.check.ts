@@ -127,7 +127,7 @@ type Body = {
   include?: string[];
   reasoning?: Record<string, unknown>;
   max_output_tokens?: number;
-  tools: { name: string }[];
+  tools: { name: string; strict?: boolean }[];
   input: { type?: string; role?: string; [field: string]: unknown }[];
 };
 type LogLine = { event?: string; [field: string]: unknown };
@@ -236,6 +236,13 @@ async function main() {
     assert.equal(request.body.tools.length, 12);
     assert.deepEqual(request.body.input.map((item) => item.role), ["developer", "user"]);
     assert.ok(!JSON.stringify([request.body, ...request.headers]).includes(USER));
+  });
+  await check("all 12 tools are sent with strict false, so optional fields stay optional", async () => {
+    const { sent } = await ask([textStep()]);
+    const tools = sent[0]?.body.tools ?? [];
+    assert.equal(tools.length, 12);
+    const others = tools.filter((tool) => tool.strict !== false).map((tool) => tool.name);
+    assert.deepEqual(others, [], "tools without strict: false");
   });
   await check("the direct Foundry address gets exactly one /v1", async () => {
     process.env.AI_BASE_URL = FOUNDRY;

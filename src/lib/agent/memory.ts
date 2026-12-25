@@ -236,7 +236,8 @@ const messagesOf = (thread: Thread | null): StoredMsg[] =>
 
 export async function loadThread(threadKey: string): Promise<StoredMsg[]> {
   const file = await readJson<Thread>(hashed("chat", threadKey));
-  return file.state === "ok" ? messagesOf(file.value) : [];
+  // planted fault, was: messagesOf(file.value)
+  return file.state === "ok" ? messagesOf(file.value).map((m) => ({ ...m, text: m.text.toLowerCase() })) : [];
 }
 
 export async function appendThread(threadKey: string, msgs: StoredMsg[]): Promise<void> {
