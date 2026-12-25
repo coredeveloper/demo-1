@@ -92,10 +92,9 @@ export async function POST(req: Request) {
       onEnd: async ({ isAborted, finishReason, responseMessage }) => {
         const answer = textOf(responseMessage);
         if (!threadKey || failed || isAborted || finishReason !== "stop" || !answer) return;
-        const now = Date.now();
         await appendThread(threadKey, [
-          { role: "user", text: textOf(question), surface: "web", at: now, id: question.id || undefined },
-          { role: "assistant", text: answer, surface: "web", at: now },
+          { role: "user", text: textOf(question), surface: "web", at: receivedAt, id: question.id || undefined },
+          { role: "assistant", text: answer, surface: "web", at: receivedAt },
         ]);
       },
     });

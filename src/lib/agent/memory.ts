@@ -25,6 +25,7 @@ export type StoredMsg = {
   role: "user" | "assistant";
   text: string;
   surface: "web" | "teams";
+  /** When the question arrived. Its answer has the same time. */
   at: number;
   /** Only for questions from the web chat: the ID that the window gave them. */
   id?: string;
@@ -248,7 +249,9 @@ export async function appendThread(threadKey: string, msgs: StoredMsg[]): Promis
     // conflict with itself. Its messages are already stored then.
     const isNew = (m: StoredMsg) =>
       !stored.some((s) => s.at === m.at && s.role === m.role && s.text === m.text);
-    return { messages: [...stored, ...msgs.filter(isNew)].slice(-CAP) };
+    // An answer can end after the one to a newer question.
+    const messages = [...stored, ...msgs.filter(isNew)].sort((a, b) => a.at - b.at);
+    return { messages: messages.slice(-CAP) };
   });
 }
 

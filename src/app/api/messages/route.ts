@@ -102,6 +102,7 @@ async function pair(code: string, userId: string, name?: string): Promise<string
 }
 
 async function handleMessage(activity: TeamsActivity) {
+  const receivedAt = Date.now();
   const serviceUrl = activity.serviceUrl;
   const conversationId = activity.conversation?.id;
   if (!serviceUrl || !conversationId) return;
@@ -154,13 +155,12 @@ async function handleMessage(activity: TeamsActivity) {
     });
     yield* result.fullStream;
   }
-  await runAnswer(answerParts(), streamer, (answer) => {
-    const now = Date.now();
-    return appendThread(threadKey, [
-      { role: "user", text, surface: "teams", at: now },
-      { role: "assistant", text: answer, surface: "teams", at: now },
-    ]);
-  });
+  await runAnswer(answerParts(), streamer, (answer) =>
+    appendThread(threadKey, [
+      { role: "user", text, surface: "teams", at: receivedAt },
+      { role: "assistant", text: answer, surface: "teams", at: receivedAt },
+    ]),
+  );
 }
 
 export async function POST(req: Request) {

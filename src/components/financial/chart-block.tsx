@@ -24,7 +24,22 @@ import {
 
 const PALETTE = ["#0E5752", "#7B2D3F", "#B8862B", "#2E7D5B", "#2F7D78", "#9FB8B0", "#6B6F75", "#A06A2C"];
 const GRID = "#E5E1D8";
-const TICK = { fontSize: 10, fill: "#6B6F75" } as const;
+// recharts wraps a text by the size in its style, so the size is not an attribute.
+const TICK = { fill: "#6B6F75", style: { fontSize: 10 } } as const;
+
+/**
+ * The two axes of a bar chart. Every bar shows its name, so names under bars are
+ * turned and long ones are cut. The tooltip has the whole name.
+ */
+const NUMBERS = { type: "number" } as const;
+const NAMES = { type: "category", dataKey: "label", interval: 0 } as const;
+const TURNED_NAMES = {
+  ...NAMES,
+  angle: -30,
+  textAnchor: "end",
+  height: 60,
+  tickFormatter: (name: string) => (name.length > 18 ? `${name.slice(0, 17).trimEnd()}…` : name),
+} as const;
 
 export type ChartSpec = {
   type: "bar" | "line" | "doughnut" | "horizontalBar";
@@ -54,6 +69,7 @@ export function ChartBlock({ spec }: { spec: ChartSpec }) {
   });
   const seriesKeys = spec.datasets.map((ds, d) => ds.label ?? `series-${d}`);
   const showLegend = seriesKeys.length > 1 || spec.type === "doughnut";
+  const isHorizontal = spec.type === "horizontalBar";
 
   return (
     <div className="mt-2 rounded-lg border border-ph-gray-200 bg-ph-paper p-3">
@@ -93,29 +109,21 @@ export function ChartBlock({ spec }: { spec: ChartSpec }) {
           ) : (
             <BarChart
               data={data}
-              layout={spec.type === "horizontalBar" ? "vertical" : "horizontal"}
+              layout={isHorizontal ? "vertical" : "horizontal"}
               margin={
-                spec.type === "horizontalBar"
+                isHorizontal
                   ? { top: 0, right: 12, left: 24, bottom: 0 }
-                  : { top: 4, right: 4, left: -22, bottom: 0 }
+                  : { top: 4, right: 4, left: 0, bottom: 0 }
               }
             >
-              <CartesianGrid stroke={GRID} vertical={spec.type === "horizontalBar"} horizontal={spec.type !== "horizontalBar"} />
-              {spec.type === "horizontalBar" ? (
-                <>
-                  <XAxis type="number" tick={TICK} axisLine={false} tickLine={false} />
-                  <YAxis type="category" dataKey="label" width={100} tick={TICK} axisLine={false} tickLine={false} />
-                </>
-              ) : (
-                <>
-                  <XAxis dataKey="label" tick={TICK} axisLine={false} tickLine={false} />
-                  <YAxis tick={TICK} axisLine={false} tickLine={false} />
-                </>
-              )}
+              <CartesianGrid stroke={GRID} vertical={isHorizontal} horizontal={!isHorizontal} />
+              {/* Never in a fragment: recharts 2 does not look into fragments of React 19. */}
+              <XAxis {...(isHorizontal ? NUMBERS : TURNED_NAMES)} tick={TICK} axisLine={false} tickLine={false} />
+              <YAxis {...(isHorizontal ? { ...NAMES, width: 100 } : NUMBERS)} tick={TICK} axisLine={false} tickLine={false} />
               <Tooltip contentStyle={{ fontSize: 11, borderRadius: 8, borderColor: GRID }} />
               {showLegend && <Legend wrapperStyle={{ fontSize: 10 }} iconSize={8} />}
               {seriesKeys.map((k, i) => (
-                <Bar key={k} dataKey={k} fill={PALETTE[i % PALETTE.length]} radius={spec.type === "horizontalBar" ? [0, 4, 4, 0] : [4, 4, 0, 0]} barSize={14} />
+                <Bar key={k} dataKey={k} fill={PALETTE[i % PALETTE.length]} radius={isHorizontal ? [0, 4, 4, 0] : [4, 4, 0, 0]} barSize={14} />
               ))}
             </BarChart>
           )}
