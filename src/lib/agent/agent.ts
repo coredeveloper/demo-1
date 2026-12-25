@@ -1,30 +1,77 @@
 /*
  * The agentic layer — ONE agent, both toolsets, two surfaces.
  *
- * Model resolution goes through the Vercel AI Gateway (plain "provider/model"
- * strings), so swapping the brain is a one-string change: set AGENT_MODEL to
- * e.g. "openai/gpt-5.4" — or an Azure-hosted deployment via Gateway BYOK —
- * without touching code. Auth: VERCEL_OIDC_TOKEN (auto on Vercel, `vercel env
- * pull` locally) or AI_GATEWAY_API_KEY.
+ * Model calls go through the Azure AI Gateway with the identity of the app
+ * (see model.ts). The model and its limits are app settings: AI_DEPLOYMENT,
+ * AI_REASONING_EFFORT and AI_MAX_OUTPUT_TOKENS.
  */
-import { ToolLoopAgent, isStepCount } from "ai";
+import type { OpenAILanguageModelResponsesOptions } from "@ai-sdk/azure";
+import { ToolLoopAgent, isStepCount, type LanguageModelUsage } from "ai";
+import { errorKind } from "./errors";
+import { agentModel, modelName, type ModelTest } from "./model";
 import { systemPrompt, type Surface } from "./system-prompt";
 import { surveyTools } from "./tools-survey";
 import { financialTools } from "./tools-financial";
 
-export const DEFAULT_MODEL = process.env.AGENT_MODEL ?? "anthropic/claude-sonnet-5";
+/**
+ * Build one agent per answer: it measures the time of that answer. `userKey` is
+ * a userTag and only goes into the log. `test` is only for check scripts.
+ */
+export function buildAgent(surface: Surface, userKey?: string, test?: ModelTest) {
+  let startedAt = Date.now();
+  let failed = false;
 
-export function buildAgent(surface: Surface, userId?: string) {
+  // streamText accepts onError, but the settings type of the agent does not list
+  // it. Without it the SDK prints the whole error, with request and headers.
+  const errorLog = {
+    onError: ({ error }: { error: unknown }) => {
+      failed = true;
+      const name = error instanceof Error ? error.name : "stream error";
+      console.error(
+        JSON.stringify({ event: "answer-error", surface, user: userKey, kind: errorKind(error), name }),
+      );
+    },
+  };
+
   return new ToolLoopAgent({
-    model: DEFAULT_MODEL,
+    ...errorLog,
+    model: agentModel(test),
     instructions: systemPrompt(surface),
     tools: { ...surveyTools, ...financialTools },
     stopWhen: isStepCount(8),
+    maxOutputTokens: Number(process.env.AI_MAX_OUTPUT_TOKENS) || 8000,
+    maxRetries: 1,
     providerOptions: {
-      gateway: {
-        user: userId ?? "demo-anonymous",
-        tags: [`surface:${surface}`, "demo:pruitthealth"],
-      },
+      azure: {
+        // The model service keeps no answer, so every step sends the whole conversation.
+        store: false,
+        reasoningEffort: process.env.AI_REASONING_EFFORT || "low",
+        // Without the null the SDK asks for detailed summaries.
+        reasoningSummary: null,
+      } satisfies OpenAILanguageModelResponsesOptions,
+    },
+    onStart: () => {
+      startedAt = Date.now();
+    },
+    onEnd: ({ steps, finishReason }) => {
+      // Not the total of the SDK: it is empty when a later step failed.
+      const sum = (tokens: (usage: LanguageModelUsage) => number | undefined) =>
+        steps.reduce((total, step) => total + (tokens(step.usage) ?? 0), 0);
+      console.log(
+        JSON.stringify({
+          event: "answer",
+          surface,
+          user: userKey,
+          model: modelName(),
+          steps: steps.length,
+          inputTokens: sum((usage) => usage.inputTokens),
+          cachedTokens: sum((usage) => usage.inputTokenDetails.cacheReadTokens),
+          outputTokens: sum((usage) => usage.outputTokens),
+          reasoningTokens: sum((usage) => usage.outputTokenDetails.reasoningTokens),
+          ms: Date.now() - startedAt,
+          finishReason: failed ? "error" : finishReason,
+        }),
+      );
     },
   });
 }
