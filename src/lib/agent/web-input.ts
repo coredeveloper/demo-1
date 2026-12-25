@@ -224,7 +224,7 @@ export function pairingAfter(
   const link = { teamsName: answer.teamsName ?? "Teams", pairedAt: answer.pairedAt ?? 0 };
   // A linked browser can show a code too. Only a new link means that the code was used.
   const isUsed = before.link !== undefined && before.link?.pairedAt !== link.pairedAt;
-  return { ...before, link, code: isUsed ? undefined : before.code };
+  return isUsed ? { link } : { ...before, link };
 }
 
 /** A new pairing code, or the sentence that tells the user why there is none. */

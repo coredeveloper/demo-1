@@ -307,10 +307,11 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
   const requestCode = async () => {
     setRequesting(true);
     const answer = await requestPairCode(webId);
-    setPairing(({ link }) => ({ link, ...answer }));
+    setPairing(({ link, code }) => ({ link, code, ...answer }));
     setRequesting(false);
   };
 
+  // Also shown next to a code: the bot asks for a fresh one when it could not save the link.
   const pairButton = (
     <>
       <button
@@ -319,7 +320,8 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
         disabled={requesting}
         className="inline-flex items-center gap-1 rounded-md border border-ph-gray-200 px-2 py-1 font-medium text-ph-gray-700 hover:border-ph-primary hover:text-ph-primary disabled:opacity-50"
       >
-        <Link2 className="h-3 w-3" /> {link ? "Pair with Teams again" : "Pair with Teams"}
+        <Link2 className="h-3 w-3" />{" "}
+        {code ? "New code" : link ? "Pair with Teams again" : "Pair with Teams"}
       </button>
       {error && <span className="text-ph-burgundy">{error}</span>}
     </>
@@ -337,7 +339,7 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
 
   return (
     <div className="mb-2.5 flex flex-wrap items-center gap-2 text-[10.5px] text-ph-gray-500">
-      {code ? (
+      {code && (
         <>
           In Teams, send the bot:{" "}
           <code className="rounded bg-ph-primary-soft px-1.5 py-0.5 font-semibold text-ph-primary">
@@ -345,9 +347,8 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
           </code>
           <span className="text-ph-gray-400">(single-use · expires in 10 min)</span>
         </>
-      ) : (
-        pairButton
       )}
+      {pairButton}
     </div>
   );
 }
