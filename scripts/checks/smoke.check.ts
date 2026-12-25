@@ -5,8 +5,10 @@
  * Exits 1 when a check fails. The self-test runs only in GitHub Actions.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -19,8 +21,9 @@ import {
 import Ajv from "ajv";
 import { AgentTimeoutError, userMessageFor } from "../../src/lib/agent/errors";
 import { DailyLimitError } from "../../src/lib/agent/budget";
+import { textOf } from "../../src/lib/agent/web-input";
 import financial from "../../src/lib/financial-data.json";
-import { FACILITIES, SURVEYS_BY_DATE_DESC, categoryFor } from "../../src/lib/mock-data";
+import { FACILITIES, SURVEYS, SURVEYS_BY_DATE_DESC, categoryFor } from "../../src/lib/mock-data";
 import questionFile from "../smoke/questions.json";
 import * as smokeModule from "../smoke/smoke.mjs";
 
@@ -38,6 +41,7 @@ type Question = {
 };
 type Answer = {
   text: string;
+  parts: string[];
   pieces: number;
   seconds: number;
   finishReason: string | null;
@@ -139,6 +143,27 @@ function factChecks() {
   };
   for (const [from, value] of Object.entries(planned)) {
     assert.equal(seen.get(from), value, `planned fact ${from}`);
+  }
+}
+
+/** A label that is missing here would give its numbers to a neighbour. */
+function labelChecks() {
+  const groups = questionFile.labels;
+  assert.ok(groups, "questions.json has no labels");
+  const known = [
+    Object.keys(financial.service_line_benchmarks),
+    Object.values(financial.state_summary).flatMap((s) => (typeof s === "string" ? [] : s.state_name)),
+  ];
+  assert.deepEqual(groups.map((group) => group.length), known.map((names) => names.length));
+  for (const [i, names] of known.entries()) {
+    for (const name of names) {
+      const fitting = groups.flat().filter((label) => new RegExp(label, "i").test(name));
+      assert.equal(fitting.length, 1, `labels for ${name}: ${fitting}`);
+      assert.ok(groups[i].includes(fitting[0]), name);
+      for (const { near } of questions.flatMap((q) => q.expect)) {
+        if (near && new RegExp(near, "i").test(name)) assert.equal(near, fitting[0], name);
+      }
+    }
   }
 }
 
@@ -259,7 +284,7 @@ Source: service-line benchmarks`;
     "\n```\n";
   const right = [7.5, 12.3, 9.3, 12.4, 10.2];
   const findings = (text: string, finishReason = "stop", errors: string[] = []) =>
-    smoke.judge(margins, { text, pieces: 9, seconds: 3, finishReason, errors }).length;
+    smoke.judge(margins, { text, parts: [text], pieces: 9, seconds: 3, finishReason, errors }).length;
 
   assert.equal(findings(table("7.5") + chart(right)), 0, "a correct answer");
   assert.ok(findings(table("17.5") + chart(right)) > 0, "17.5 instead of 7.5");
@@ -269,6 +294,280 @@ Source: service-line benchmarks`;
   assert.ok(findings(table("7.5") + chart(right), "length") > 0, "cut answer");
   assert.ok(findings(table("7.5") + chart(right), "stop", ["A sentence."]) > 0, "error part");
   assert.ok(findings("I can’t answer this with confidence because of X.") > 0, "refusal");
+}
+
+const CHART = `
+\`\`\`chart
+{"type":"bar","labels":["Skilled Nursing","Assisted Living","Home Health","Hospice","Rehabilitation"],"datasets":[{"label":"Operating margin %","data":[7.5,12.3,9.3,12.4,10.2]}]}
+\`\`\`
+Source: service-line benchmarks`;
+
+/** Correct answers in the many forms of a real model: [question, answer]. */
+const RIGHT_ANSWERS: [id: string, text: string][] = [
+  ["margin-by-line", `| Service line | Locations | Operating margin |
+|---|---:|---:|
+| **Hospice** | 13 | **12.4%** |
+| Assisted Living | 30 | 12.3% |
+| Rehabilitation | 12 | 10.2% |
+| Home Health | 29 | 9.3% |
+| Skilled Nursing | 96 | 7.5% |`],
+  ["margin-by-line", `| Metric | Skilled Nursing | Assisted Living | Home Health | Hospice | Rehab |
+|---|---|---|---|---|---|
+| Locations | 96 | 30 | 29 | 13 | 12 |
+| Operating margin | 7.5% | 12.3% | 9.3% | 12.4% | 10.2% |`],
+  ["margin-by-line", `| Service line | Margin | Note |
+|---|---|---|
+| Hospice | 12.4% | just above Assisted Living |
+| Assisted Living | 12.3% | just below Hospice |
+| Rehabilitation | 10.2% | |
+| Home Health | 9.3% | |
+| Skilled Nursing (SNF) | 7.5% | 4.9 points below Hospice |`],
+  ["margin-by-line", `- **Hospice:** 12.4%
+- **Assisted Living:** 12.3%, only 0.1 points behind Hospice
+- **Rehabilitation:** 10.2%
+- **Home Health:** 9.3%
+- **Skilled Nursing:** 7.5%`],
+  ["margin-by-line", `1. Hospice (13 locations, $184M revenue, 12.4% margin)
+2. Assisted Living (30 locations, $382M revenue, 12.3% margin)
+3. Rehabilitation (12 locations, $139M revenue, 10.2% margin)
+4. Home Health (29 locations, $471M revenue, 9.3% margin)
+5. Skilled Nursing (96 locations, $1,714M revenue, 7.5% margin)`],
+  ["margin-by-line", `### Hospice
+- Locations: 13
+- Operating margin: 12.4%
+
+### Assisted Living
+- Operating margin: 12.3%
+
+### Rehabilitation
+- Operating margin: 10.2%
+
+### Home Health
+- Operating margin: 9.3%
+
+### Skilled Nursing
+- Operating margin: 7.5%`],
+  ["margin-by-line", "Hospice leads the whole portfolio at 12.4 percent, Assisted Living follows at 12.3 percent, Rehabilitation earns 10.2 percent, Home Health 9.3 percent, and Skilled Nursing trails at 7.5 percent."],
+  ["margin-by-line", "Skilled Nursing, Assisted Living, Home Health, Hospice and Rehabilitation have operating margins of 7.5%, 12.3%, 9.3%, 12.4% and 10.2%, respectively."],
+  ["margin-by-line", "Margins of 7.5%, 12.3%, 9.3%, 12.4% and 10.2% belong to Skilled Nursing (SNF), Assisted Living, Home Health, Hospice and Rehabilitation, in this order."],
+  ["margin-by-line", "Margins range from 7.5% in Skilled Nursing to 12.4% in Hospice. Assisted Living is close behind with 12.3%. Rehabilitation has 10.2% and Home Health 9.3%."],
+  ["margin-by-line", "Hospice and Assisted Living lead with 12.4% and 12.3%. Next come Rehabilitation (10.2%) and Home Health (9.3%). Skilled Nursing, the largest line with 96 locations, has the lowest margin: 7.5%."],
+  ["margin-by-line", "Hospice – 12.4%, Assisted Living – 12.3%, Rehabilitation – 10.2%, Home Health – 9.3%, Skilled Nursing – 7.5%"],
+  ["margin-by-line", "12.4% – Hospice, 12.3% – Assisted Living, 10.2% – Rehabilitation, 9.3% – Home Health, 7.5% – Skilled Nursing"],
+  ["states", "Georgia has 48 citations and Maryland has 28 citations in total. Source: portfolio dataset."],
+  ["states", "Georgia and Maryland have 48 and 28 citations in total. Source: portfolio dataset."],
+  ["states", "Georgia, South Carolina and North Carolina have the most citations (48, 36 and 33). Per location, Maryland is highest: 28 citations in 6 locations. Source: portfolio dataset."],
+  ["states", "In the last 12 months, Georgia was highest in total, with 48 citations, and Maryland was highest per location, with 28. Source: portfolio dataset."],
+  ["states", "With 48 citations, Georgia has the highest total, and with 28 in only 6 locations, Maryland has the highest rate. Source: portfolio dataset."],
+  ["states", "Maryland carries the highest density of citations of all six states in the whole portfolio, even though it is by far the smallest one: 28 citations in 6 locations (4.7 per location), versus Georgia's 48 in 70 (0.7). Source: portfolio dataset."],
+  ["states", `By total count: Georgia (48), South Carolina (36), North Carolina (33), Maryland (28), Florida (23), Tennessee (21).
+
+Source: portfolio dataset`],
+  ["states", `| State | Citations (12 months) | Locations | Per location |
+|---|---|---|---|
+| Georgia (GA) | 48 | 70 | 0.69 |
+| Florida (FL) | 23 | 28 | 0.82 |
+| Maryland (MD) | 28 | 6 | 4.67 |
+
+Source: portfolio dataset`],
+  ["states", `**Georgia**, the highest total
+
+- Citations: 48
+- Locations: 70
+
+**Maryland**, the highest rate
+
+- Citations: 28
+- Locations: 6
+
+Source: portfolio dataset`],
+  ["list-2", "The infection-control citation (F0880) has scope-severity grade **L**, which is Immediate Jeopardy. Source: survey dataset."],
+  ["list-2", "**Grade L – Immediate Jeopardy.** The scale runs from A to L. Source: survey dataset."],
+  ["list-2", "F0880 has a scope-severity (how serious and how widespread) grade of **L**, Immediate Jeopardy. Source: survey dataset."],
+  ["list-2", "The grade of the infection-control citation (F0880) is **L** (Immediate Jeopardy, grades J–L). Source: survey dataset."],
+  ["list-2", "On the CMS severity scale (A–L), F0880 is graded **L**: Immediate Jeopardy. Source: survey dataset."],
+  ["list-2", "The scope-severity grade assigned to F0880 is **L**, Immediate Jeopardy. Source: survey dataset."],
+  ["list-2", `- **Citation:** F0880
+- **Scope/severity:** L
+- **Level:** Immediate Jeopardy
+
+Source: survey dataset`],
+  ["list-2", `| F-tag | Category | Grade | Severity |
+|---|---|---|---|
+| F0880 | Infection Prevention & Control | **L** | Immediate Jeopardy |
+| F0656 | Comprehensive Care Planning | H | Actual harm |
+
+Source: survey dataset`],
+  ["list-3", "Fleming Island has **120 beds**."],
+  ["list-3", "| Facility | Beds |\n|---|---|\n| Fleming Island | 120 |"],
+  ["last-1", "The Hospice operating margin is 12.4%, the best of the five lines, just ahead of Assisted Living at 12.3%."],
+  ["last-2", "Maryland is lowest at 78.8%, followed by North Carolina at 83.2%."],
+  ["last-3", "The Hospice line has 13 locations."],
+];
+
+/** The same forms with wrong facts: [question, answer, value that must be reported]. */
+const WRONG_ANSWERS: [id: string, text: string, value: string][] = [
+  ["states", "Georgia has 28 citations and Maryland has 48 citations in total. Source: portfolio dataset.", "48"],
+  ["states", "Georgia and Maryland have 28 and 48 citations. Source: portfolio dataset.", "48"],
+  ["states", "With 28 citations, Georgia has the highest total, and with 48, Maryland has the highest rate. Source: portfolio dataset.", "48"],
+  ["states", "Georgia has 48 citations in total. Maryland has 26 citations, and Florida has 28 locations. Source: portfolio dataset.", "28"],
+  ["states", `| State | Citations | Locations |
+|---|---|---|
+| Georgia | 28 | 70 |
+| Maryland | 48 | 6 |
+
+Source: portfolio dataset`, "48"],
+  ["list-2", "The infection-control citation has scope-severity grade J (Immediate Jeopardy); the scale runs from A to L. Source: survey dataset.", "L"],
+  ["list-2", "The citation has grade **J**, Immediate Jeopardy. The highest possible is grade L. Source: survey dataset.", "L"],
+  ["list-2", "The citation is Immediate Jeopardy (grade J–L). Source: survey dataset.", "L"],
+  ["list-2", "The citation has severity J on the scale from grade A to grade L, Immediate Jeopardy. Source: survey dataset.", "L"],
+  ["list-2", `| F-tag | Grade | Severity |
+|---|---|---|
+| F0880 | J | Immediate Jeopardy |
+
+Grades run from A to L. Source: survey dataset`, "L"],
+  ["margin-by-line", `- **Hospice:** 12.3%
+- **Assisted Living:** 12.4%
+- **Rehabilitation:** 10.2%
+- **Home Health:** 9.3%
+- **Skilled Nursing:** 7.5%`, "12.4"],
+  ["margin-by-line", `| Service line | Margin |
+|---|---|
+| Hospice | 12.3% |
+| Assisted Living | 12.4% |
+| Rehabilitation | 10.2% |
+| Home Health | 9.3% |
+| Skilled Nursing | 7.5% |`, "12.4"],
+  ["margin-by-line", `| Metric | Skilled Nursing | Assisted Living | Home Health | Hospice | Rehab |
+|---|---|---|---|---|---|
+| Operating margin | 7.5% | 12.4% | 9.3% | 12.3% | 10.2% |`, "12.4"],
+  ["margin-by-line", "Hospice leads at 12.3%, Assisted Living follows at 12.4%, Rehabilitation has 10.2%, Home Health 9.3% and Skilled Nursing 7.5%.", "12.4"],
+  ["margin-by-line", "Margins are 12.3% in Hospice, 12.4% in Assisted Living, 10.2% in Rehabilitation, 9.3% in Home Health and 7.5% in Skilled Nursing.", "12.4"],
+  ["margin-by-line", "Skilled Nursing, Assisted Living, Home Health, Hospice and Rehabilitation have operating margins of 7.5%, 12.4%, 9.3%, 12.3% and 10.2%, respectively.", "12.4"],
+  ["last-1", "Assisted Living has 12.4% and Hospice has 12.3%.", "12.4"],
+];
+
+const findingsFor = (id: string, text: string) => {
+  const question = questions.find((q) => q.id === id);
+  assert.ok(question, id);
+  const full = question.chart ? text + CHART : text;
+  return smoke.judge(question, { text: full, parts: [full], pieces: 9, seconds: 3, finishReason: "stop", errors: [] });
+};
+
+function rightAnswersCheck() {
+  const refused = RIGHT_ANSWERS.flatMap(([id, text]) => {
+    const findings = findingsFor(id, text);
+    return findings.length ? [`${id}: ${findings.join(", ")}\n${text}`] : [];
+  });
+  assert.equal(refused.length, 0, `correct answers were refused:\n${refused.join("\n\n")}`);
+}
+
+/** Every correct answer with two of its expected numbers exchanged. */
+const exchanged = (id: string, text: string): [id: string, text: string, value: string][] => {
+  const values = questions.find((q) => q.id === id)!.expect.flatMap((f) => (typeof f.value === "number" ? `${f.value}` : []));
+  return values.flatMap((a, i) =>
+    values.slice(i + 1).map((b): [string, string, string] => [
+      id,
+      text.replace(/\d+(\.\d+)?/g, (number) => (number === a ? b : number === b ? a : number)),
+      a,
+    ]),
+  );
+};
+
+function wrongAnswersCheck() {
+  const swapped = RIGHT_ANSWERS.flatMap(([id, text]) => exchanged(id, text));
+  assert.ok(swapped.length > 100, `${swapped.length} answers with exchanged numbers`);
+  const accepted = [...WRONG_ANSWERS, ...swapped].flatMap(([id, text, value]) =>
+    findingsFor(id, text).some((finding) => finding.startsWith(`${value} `)) ? [] : [`${id}, ${value}: ${text}`],
+  );
+  assert.equal(accepted.length, 0, `wrong answers were accepted:\n${accepted.join("\n\n")}`);
+}
+
+/* ── a whole run against a server of this check ────────────────────── */
+
+type Outcome = { results: { id: string; findings: string[] }[] };
+
+async function runAgainst(level: string, answer: (route: string, body: string) => Response): Promise<Outcome> {
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const bytes of req) body += bytes;
+    const reply = answer(`${req.method} ${req.url}`, body);
+    res.writeHead(reply.status, Object.fromEntries(reply.headers));
+    res.end(Buffer.from(await reply.arrayBuffer()));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const json = path.join(mkdtempSync(path.join(tmpdir(), "smoke-check-")), "result.json");
+  const args = ["--url", url, "--level", level, "--gap", "0", "--json", json];
+  // Not spawnSync: it would stop the server of this process.
+  const child = spawn(process.execPath, [inRoot("scripts/smoke/smoke.mjs"), ...args], { timeout: 60_000 });
+  let output = "";
+  child.stdout.on("data", (bytes) => (output += bytes));
+  child.stderr.on("data", (bytes) => (output += bytes));
+  await new Promise((done) => child.on("close", done));
+  server.closeAllConnections();
+  server.close();
+  assert.ok(existsSync(json), output);
+  return JSON.parse(readFileSync(json, "utf8"));
+}
+
+/** The browser sends the text parts back as it got them, for example those before and after a tool call. */
+async function partsCheck() {
+  const sent = ["I look this up.", "Fleming Island has one open survey."];
+  const text = (id: string, delta: string): UIMessageChunk[] => [
+    { type: "text-start", id },
+    { type: "text-delta", id, delta },
+    { type: "text-end", id },
+  ];
+  const requests: { threadKey?: string; messages: { role: string; parts: { type: string; text: string }[] }[] }[] = [];
+  await runAgainst("full", (route, body) => {
+    if (route !== "POST /api/agent") return new Response("not found", { status: 404 });
+    requests.push(JSON.parse(body));
+    return streamOf([
+      { type: "start" },
+      ...text("t1", sent[0]),
+      ...text("t2", sent[1]),
+      { type: "finish", finishReason: "stop" },
+    ]);
+  });
+  const replies = requests.flatMap((r) => r.messages.filter((m) => m.role === "assistant"));
+  assert.equal(replies.length, 3, "1 answer goes back with the second question of the list, 2 with the third");
+  for (const reply of replies) {
+    // The server finds a stored answer again only by its exact text.
+    assert.equal(textOf(reply), sent.join(""), "text that the server reads from the answer");
+    assert.deepEqual(reply.parts, sent.map((part) => ({ type: "text", text: part })));
+  }
+}
+
+async function surveyPageCheck() {
+  const html = (text: string) => new Response(text, { headers: { "content-type": "text/html" } });
+  const findingsOf = async (page: (facility: string) => Response) => {
+    const surveys: string[] = [];
+    const { results } = await runAgainst("quick", (route) => {
+      const [, facilityId] = route.match(/^GET \/surveys\/survey-([a-z-]+)-\d+-\d+$/) ?? [];
+      if (facilityId) {
+        surveys.push(route.replace("GET /surveys/", ""));
+        return page(FACILITIES.find((f) => f.id === facilityId)?.name ?? "unknown");
+      }
+      return route === "GET /surveys" ? html("all surveys") : new Response("not found", { status: 404 });
+    });
+    const t6 = results.find((r) => r.id === "T6");
+    assert.ok(t6, "T6 did not run");
+    return { surveys, findings: t6.findings.filter((finding) => finding.includes("/surveys/")) };
+  };
+
+  const right = await findingsOf((facility) => html(`<h2 class="title">${facility}</h2>`));
+  assert.equal(right.surveys.length, 1, "T6 opens one survey page");
+  const [opened] = right.surveys;
+  const withoutDay = (id: string) => id.replace(/\d+$/, "");
+  assert.ok(SURVEYS.some((s) => withoutDay(s.id) === withoutDay(opened)), `${opened} is no survey`);
+  assert.ok(!SURVEYS.some((s) => s.id === opened), `${opened} has the day of today`);
+  assert.deepEqual(right.findings, []);
+
+  const missing = await findingsOf(() => new Response("not found", { status: 404 }));
+  assert.notEqual(missing.findings.length, 0, "a survey page with status 404 is accepted");
+  const other = await findingsOf(() => html("<h2>This page could not be found.</h2>"));
+  assert.notEqual(other.findings.length, 0, "a survey page without the name of the facility is accepted");
 }
 
 function selfTestCheck() {
@@ -298,26 +597,33 @@ function selfTestCheck() {
 const template = () => readFileSync(inRoot("teams/manifest.template.json"), "utf8");
 const manifestWithoutId = () => JSON.parse(template().replaceAll("{{BOT_ID}}", NO_ID));
 
-async function officialSchema(): Promise<Record<string, unknown>> {
+type Load = (url: string, init?: RequestInit) => Promise<Response>;
+
+async function officialSchema(load: Load, print: (line: string) => void): Promise<Record<string, unknown> | null> {
   for (let attempt = 1; ; attempt++) {
     try {
-      const res = await fetch(SCHEMA_URL, { signal: AbortSignal.timeout(15_000) });
+      const res = await load(SCHEMA_URL, { signal: AbortSignal.timeout(15_000) });
       assert.equal(res.status, 200, "status of the schema");
       return (await res.json()) as Record<string, unknown>;
     } catch (e) {
-      if (attempt === 3) throw new Error(`the official schema could not be loaded: ${e}`);
+      if (attempt < 3) continue;
+      print(`::warning::the Teams manifest was not compared with the official schema, it could not be loaded: ${e}`);
+      return null;
     }
   }
 }
 
-async function manifestCheck() {
-  const schema = await officialSchema();
-  // It says draft-04 but uses "const", so it is read with the newer rules.
-  delete schema.$schema;
-  const validate = new Ajv({ allErrors: true, unknownFormats: "ignore" }).compile(schema);
+async function manifestCheck(load: Load = fetch, print: (line: string) => void = console.log) {
   const manifest = manifestWithoutId();
-  assert.ok(validate(manifest), JSON.stringify(validate.errors, null, 2));
-  assert.ok(!validate({ ...manifest, manifestVersion: "1.29" }), "the schema accepts everything");
+  const schema = await officialSchema(load, print);
+  // Without the web site of Microsoft only this comparison is missing. A deployment must not depend on it.
+  if (schema) {
+    // It says draft-04 but uses "const", so it is read with the newer rules.
+    delete schema.$schema;
+    const validate = new Ajv({ allErrors: true, unknownFormats: "ignore" }).compile(schema);
+    assert.ok(validate(manifest), JSON.stringify(validate.errors, null, 2));
+    assert.ok(!validate({ ...manifest, manifestVersion: "1.29" }), "the schema accepts everything");
+  }
 
   assert.equal(manifest.$schema, SCHEMA_URL);
   assert.equal(manifest.bots.length, 1);
@@ -327,6 +633,27 @@ async function manifestCheck() {
   for (const other of ["configurableTabs", "staticTabs", "composeExtensions"]) {
     assert.equal(manifest[other], undefined, other);
   }
+}
+
+async function schemaOutageCheck() {
+  for (const [name, answer] of [
+    ["no connection", () => Promise.reject(new Error("fetch failed"))],
+    ["status 503", () => Promise.resolve(new Response("busy", { status: 503 }))],
+    ["a page instead of the schema", () => Promise.resolve(new Response("<html></html>"))],
+  ] as [string, () => Promise<Response>][]) {
+    let tries = 0;
+    const lines: string[] = [];
+    const load = () => {
+      tries += 1;
+      return answer();
+    };
+    await assert.doesNotReject(manifestCheck(load, (line) => lines.push(line)), `${name} fails the check`);
+    assert.equal(tries, 3, `tries with ${name}`);
+    assert.equal(lines.length, 1, name);
+    assert.match(lines[0], /^::warning::/, name);
+  }
+  const strict = () => Promise.resolve(Response.json({ required: ["not-in-the-manifest"] }));
+  await assert.rejects(manifestCheck(strict), /not-in-the-manifest/, "a loaded schema is not strict any more");
 }
 
 function iconCheck() {
@@ -400,12 +727,18 @@ function idCheck() {
 async function main() {
   await check("the questions cover the test plan and stay within 16", questionChecks);
   await check("the expected facts equal the data files", factChecks);
+  await check("the labels of the questions are complete", labelChecks);
   await check("the reader understands the stream of the ai package", readerCheck);
   await check("the fake server streams in the format of the ai package", fakeStreamCheck);
   await check("the sentences of the usage limits are recognised", limitCheck);
   await check("wrong, cut and refused answers are found", judgeCheck);
+  await check("correct answers in many forms are accepted", rightAnswersCheck);
+  await check("swapped numbers and a wrong grade in the text are found", wrongAnswersCheck);
+  await check("the text parts of an answer go back as separate parts", partsCheck);
+  await check("T6 opens a survey page with an ID from another day", surveyPageCheck);
   await check("the self-test finds exactly the five planted faults", selfTestCheck);
-  await check("the Teams manifest fits the official schema 1.30, personal chat only", manifestCheck);
+  await check("the Teams manifest fits the official schema 1.30, personal chat only", () => manifestCheck());
+  await check("without the official schema there is a warning, with it the check is strict", schemaOutageCheck);
   await check("the icons have the right sizes", iconCheck);
   await check("the Teams package is complete, stays outside and hides the ID", packageCheck);
   await check("no app ID is in teams and scripts", idCheck);

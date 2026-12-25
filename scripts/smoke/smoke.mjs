@@ -33,6 +33,8 @@ const BUSY_WAIT_S = 60;
 
 const newAnswer = () => ({
   text: "",
+  /** The text parts, as the browser keeps them and sends them back. */
+  parts: [],
   pieces: 0,
   seconds: 0,
   finishReason: null,
@@ -59,9 +61,9 @@ export async function readAnswer(response) {
           continue;
         }
         const part = JSON.parse(data);
-        if (part.type === "text-start" && answer.text) answer.text += "\n\n";
+        if (part.type === "text-start") answer.parts.push("");
         if (part.type === "text-delta" && part.delta) {
-          answer.text += part.delta;
+          answer.parts.push((answer.parts.pop() ?? "") + part.delta);
           hasText = true;
         }
         if (part.type === "error") answer.errors.push(part.errorText);
@@ -79,6 +81,7 @@ export async function readAnswer(response) {
   } catch (e) {
     answer.errors.push(`The stream broke: ${e.message}`);
   }
+  answer.text = answer.parts.join("\n\n");
   return answer;
 }
 
@@ -102,28 +105,150 @@ const plain = (text) =>
     .replace(/[\u00a0\u2009\u202f]/g, " ")
     .replace(/[\u2010\u2011]/g, "-");
 
-const escaped = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** A whole number: 7.55 and 17.5 are not 7.5, F0880 and 2,5 are none. */
+const NUMBER = /(?<!\w|\d[.,])\d+(?:,\d{3})*(?:\.\d+)?(?![.,]?\d)/g;
 
-/** 7.5 fits 7.5 and 7.50, but not 17.5 or 7.55. A letter must stand alone, not in "J-L". */
-const valuePattern = (value) =>
-  typeof value === "number"
-    ? new RegExp(`(?<![\\w]|\\d[.,])${escaped(value)}${Number.isInteger(value) ? "" : "0*"}(?!\\d|[.,]\\d)`, "g")
-    : new RegExp(`(?<![\\w–-])${escaped(value)}(?![\\w–-])`, "g");
+/** The labels and numbers of a line, from left to right. */
+function marksIn(line, labels) {
+  const all = (pattern, content) =>
+    [...line.matchAll(pattern)].map((m) => ({ ...content(m[0]), at: m.index, end: m.index + m[0].length }));
+  return [
+    ...labels.flatMap((label) => all(new RegExp(`(?:${label})\\w*`, "gi"), () => ({ label }))),
+    ...all(NUMBER, (digits) => ({ number: Number(digits.replaceAll(",", "")) })),
+  ].sort((a, b) => a.at - b.at);
+}
 
-const NEAR = 80;
+/** How clearly a text separates its two sides: 2 = a new sentence, 1 = a new part of it, 0 = not at all. */
+function breakIn(text) {
+  if (/[.;!?](\s|$)/.test(text.replace(/\bvs\./gi, "vs"))) return 2;
+  const words = "and|but|while|whereas|versus|vs|against|compared|followed|ahead|behind|above|below|over|than";
+  return new RegExp(`[,|/)–—]|\\s-\\s|\\b(?:${words})\\b`, "i").test(text) ? 1 : 0;
+}
 
-function isNear(text, near, value) {
-  const labels = [...text.matchAll(new RegExp(near, "gi"))];
-  return [...text.matchAll(valuePattern(value))].some((v) =>
-    labels.some((l) => {
-      const gap = v.index >= l.index ? v.index - (l.index + l[0].length) : l.index - (v.index + v[0].length);
-      return gap <= NEAR;
-    }),
+/** Between two labels of one list, such as "Georgia (GA) and Maryland". */
+const LIST_GAP = /^(?:'s)?(?:\s*\([^)\d]*\))?(?:[\s,&/()]|\b(?:and|vs\.?|versus)(?=\s))*$/i;
+
+/** "Georgia and Maryland have 48 and 28": as many numbers as labels, in the same order. */
+function pairsInOrder(line, marks, wanted) {
+  const pairs = new Map();
+  for (let start = 0, end; start < marks.length; start = end + 1) {
+    end = start;
+    if (!marks[start].label) continue;
+    while (marks[end + 1]?.label && LIST_GAP.test(line.slice(marks[end].end, marks[end + 1].at))) end += 1;
+    const names = marks.slice(start, end + 1).filter((m, i, list) => m.label !== list[i - 1]?.label);
+    if (names.length < 2) continue;
+
+    const after = [];
+    for (let i = end + 1; marks[i] && !marks[i].label; i++) {
+      if (after.length && breakIn(line.slice(marks[i - 1].end, marks[i].at)) === 2) break;
+      after.push(marks[i]);
+    }
+    const before = marks.slice(0, start);
+    const fit = (numbers) =>
+      [numbers.filter((m) => wanted.includes(m.number)), numbers].find((list) => list.length === names.length);
+    const numbers = fit(after) ?? (before.some((m) => m.label) ? undefined : fit(before));
+    numbers?.forEach((m, i) => pairs.set(m, names[i].label));
+  }
+  return pairs;
+}
+
+/** The label before or after a number, whichever is not separated from it. */
+function neighbour(line, marks, index, labelFirst) {
+  const mark = marks[index];
+  const before = marks.slice(0, index).findLast((m) => m.label);
+  const after = marks.slice(index + 1).find((m) => m.label);
+  if (!before || !after) return (before ?? after)?.label;
+  const gapAfter = line.slice(mark.end, after.at);
+  const breakBefore = breakIn(line.slice(before.end, mark.at));
+  const breakAfter = breakIn(gapAfter);
+  if (breakBefore !== breakAfter) return (breakBefore < breakAfter ? before : after).label;
+  if (breakBefore === 0) return (/\b(?:in|for)\s+(?:the |our )?$/.test(gapAfter) ? after : before).label;
+  return (labelFirst ? before : after).label;
+}
+
+function linksIn(line, labels, wanted) {
+  const marks = marksIn(line, labels);
+  const pairs = pairsInOrder(line, marks, wanted);
+  const labelFirst = Boolean(marks.find((m) => m.label || wanted.includes(m.number))?.label);
+  return marks.flatMap((mark, i) =>
+    mark.label ? [] : [{ number: mark.number, label: pairs.get(mark) ?? neighbour(line, marks, i, labelFirst) }],
   );
 }
 
-function missingFact(text, fact) {
-  if (fact.near) return isNear(text, fact.near, fact.value) ? null : `${fact.value} is not next to "${fact.near}"`;
+/** Lines with their table cells. header is the first row of the table, null outside of a table. */
+function* linesOf(text) {
+  let header = null;
+  for (const line of text.split("\n")) {
+    const cells = /^\s*\|/.test(line) ? line.split("|").slice(1) : null;
+    header = cells && (header ?? cells);
+    yield { line, cells, header };
+  }
+}
+
+/**
+ * Gives each number to one label only: the one in its table row or column, the
+ * nearest one in its line, or the heading above a line without a label.
+ */
+function numbersByLabel(text, labels, wanted) {
+  const labelIn = (part) => marksIn(part ?? "", labels).find((m) => m.label)?.label;
+  const links = [];
+  let heading;
+  for (const { line, cells, header } of linesOf(text)) {
+    if (cells) {
+      const row = labelIn(line);
+      cells.forEach((cell, i) => {
+        for (const link of linksIn(cell, labels, wanted)) {
+          links.push({ ...link, label: link.label ?? row ?? labelIn(header[i]) ?? heading });
+        }
+      });
+      continue;
+    }
+    const inLine = linksIn(line, labels, wanted);
+    const names = new Set(marksIn(line, labels).flatMap((m) => m.label ?? []));
+    if (names.size > 0) {
+      heading = names.size === 1 && !inLine.some((l) => wanted.includes(l.number)) ? [...names][0] : undefined;
+    } else if (/^\s*#/.test(line)) heading = undefined;
+    links.push(...inLine.map((link) => ({ ...link, label: link.label ?? heading })));
+  }
+  return links;
+}
+
+/** A grade that is not the start of a scale, such as "J–L" or "A to L". */
+const LETTER = /([B-L])(?!\w)(?!\s*(?:to|through|[–—-])\s*(?:grade\s+)?[A-L](?!\w))/.source;
+/** Words and signs without a meaning of their own. (?=(…))\1 never tries a second way, so long texts stay fast. */
+const FILLER = String.raw`(?=((?:[\s:=|"'–—-]|\((?!${LETTER})[^()]{0,80}\)|\b(?:is|was|of|as|at|an?|the|level|letter|code|score|rating)\b)*))`;
+/** "grade of **L**", "Grade | L", "graded L", and "grade for F0880 is L". */
+const GRADE_AFTER = [
+  new RegExp(`^d?${FILLER}\\1\\(?${LETTER}`),
+  new RegExp(`^d?\\s*(?:\\([^()]*\\)\\s*)?(?:of|for|on|assigned|given)\\s[^.;|]{1,80}?\\s(?:is|was)\\b${FILLER}\\1${LETTER}`),
+];
+const GRADE_RANGE_BEFORE = /(?:\b[A-L]\s*(?:to|through|[–—-])|\bup to)\s*$/;
+
+/** The first grade directly after its label or below it in a table. A scale such as "A to L" is no grade. */
+function firstGrade(text, near) {
+  for (const { line, cells, header } of linesOf(text)) {
+    for (const label of line.matchAll(new RegExp(near, "gi"))) {
+      const rest = line.slice(label.index + label[0].length);
+      const letter = GRADE_AFTER.map((pattern) => rest.match(pattern)?.at(-1)).find(Boolean);
+      if (letter && !GRADE_RANGE_BEFORE.test(line.slice(0, label.index))) return letter;
+    }
+    const below = cells?.find((cell, i) => new RegExp(near, "i").test(header[i] ?? "") && /^\s*[A-L](?!\w)/.test(cell));
+    if (below) return below.trim()[0];
+  }
+  return null;
+}
+
+function missingFact(text, fact, facts) {
+  if (typeof fact.value === "string") {
+    const grade = firstGrade(text, fact.near);
+    return grade === fact.value ? null : `${fact.value} is not directly after "${fact.near}", found ${grade}`;
+  }
+  if (fact.near) {
+    const labels = QUESTIONS.labels.find((group) => group.includes(fact.near)) ?? [fact.near];
+    const wanted = facts.flatMap((f) => (labels.includes(f.near) ? f.value : []));
+    const found = numbersByLabel(text, labels, wanted).some((l) => l.label === fact.near && l.number === fact.value);
+    return found ? null : `${fact.value} does not belong to "${fact.near}"`;
+  }
   const loose = (value) => value.toLowerCase().replace(/[-\s]+/g, " ");
   if (fact.text) return loose(text).includes(loose(fact.text)) ? null : `"${fact.text}" is missing`;
   return new RegExp(fact.pattern, "i").test(text) ? null : `nothing fits /${fact.pattern}/`;
@@ -162,7 +287,7 @@ export function judge(question, answer) {
 
   const text = plain(answer.text);
   for (const fact of question.expect) {
-    const missing = missingFact(text, fact);
+    const missing = missingFact(text, fact, question.expect);
     if (missing) findings.push(missing);
   }
   const forbidden = [...QUESTIONS.forbidAlways, ...(question.refusal ? [] : QUESTIONS.forbidRefusal), ...(question.forbid ?? [])];
@@ -302,7 +427,7 @@ class Run {
     const message = { id: randomUUID(), role: "user", parts: [{ type: "text", text: question.ask }] };
     const answer = await this.ask([...history, message], threadKey);
     this.answers.push({ id: question.id, test: question.test, ask: question.ask, ...answer });
-    const reply = { id: randomUUID(), role: "assistant", parts: [{ type: "text", text: answer.text }] };
+    const reply = { id: randomUUID(), role: "assistant", parts: answer.parts.map((text) => ({ type: "text", text })) };
     return { answer, history: [...history, message, reply] };
   }
 
@@ -340,12 +465,16 @@ class Run {
       } else if (body.length === 0) findings.push(`${route}: empty`);
       return body;
     };
-    const [home, , , pdf] = await Promise.all([
+    // The number of the day at its end is long ago, as in an old link.
+    const { route: surveyRoute, facility } = QUESTIONS.surveyPage;
+    const [home, , , pdf, survey] = await Promise.all([
       load("/", "text/html"),
       load("/surveys", "text/html"),
       load("/financial", "text/html"),
       load("/samples/fleming-island-f0677.pdf", "application/pdf"),
+      load(surveyRoute, "text/html"),
     ]);
+    if (!survey.toString("utf8").includes(`>${facility}<`)) findings.push(`${surveyRoute}: does not show "${facility}"`);
     if (pdf.subarray(0, 5).toString("latin1") !== "%PDF-") findings.push("the PDF is not a PDF");
     const asset = home.toString("utf8").match(/\/_next\/static\/[^"'\\\s?]+\.js/);
     if (asset) await load(asset[0], "javascript");
@@ -631,6 +760,7 @@ export async function startFakeServer(fault = "none") {
     const route = `${req.method} ${req.url}`;
     if (route === "GET /api/health") reply(200, { status: "ok", commit: fault === "old-commit" ? "b".repeat(40) : COMMIT });
     else if (["GET /", "GET /surveys", "GET /financial"].includes(route)) reply(200, '<script src="/_next/static/chunks/main.js"></script>');
+    else if (route === `GET ${QUESTIONS.surveyPage.route}`) reply(200, `<h2>${QUESTIONS.surveyPage.facility}</h2>`);
     else if (route === "GET /_next/static/chunks/main.js") reply(200, "0;", { "content-type": "application/javascript" });
     else if (route === "GET /samples/fleming-island-f0677.pdf") reply(200, "%PDF-1.7", { "content-type": "application/pdf" });
     else if (route === "GET /api/messages") reply(200, { endpoint: "fake", configured: true, outboundAuth: "ok" });
