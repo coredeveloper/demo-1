@@ -826,6 +826,7 @@ async function checkWindow() {
 
   await check("a new link removes the code and shows the label, a lost link removes only the label", () => {
     const code = "ABC234";
+    const error = "Too many pairing codes.";
     const link = { teamsName: "Test user", pairedAt: PAIRED_AT };
     const newLink = { teamsName: "Other user", pairedAt: PAIRED_AT + 1 };
     type Answer = Parameters<typeof pairingAfter>[1];
@@ -836,12 +837,21 @@ async function checkWindow() {
       ["the first answer comes after the code", { code }, { paired: true, ...link }, { link, code }],
       ["a linked browser loses its link", { link, code }, { paired: false }, { link: null, code }],
       ["a browser waits for its first link", { link: null, code }, { paired: false }, { link: null, code }],
+      ["a code is used after a refused request for another one", { link, code, error }, { paired: true, ...newLink }, { link: newLink }],
+      ["a browser waits after a refused request", { link, code, error }, { paired: true, ...link }, { link, code, error }],
       ["an error reply", { link, code }, JSON.parse('{"error":"Please wait."}'), { link, code }],
     ];
     for (const [name, before, answer, after] of cases) {
       const result = pairingAfter(before, answer);
-      assert.deepEqual([result.link, result.code], [after.link, after.code], name);
+      assert.deepEqual([result.link, result.code, result.error], [after.link, after.code, after.error], name);
     }
+  });
+
+  await check("the window offers a new code while one is shown", () => {
+    // A code is used up when the bot could not save the link, and the bot then asks for a fresh one.
+    const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
+    assert.match(dock, /expires in 10 min\)<\/span>\s+<\/>\s+\)\}\s+\{pairButton\}\s+<\/div>/, "button next to the code");
+    assert.ok(dock.includes("({ link, code }) => ({ link, code, ...answer })"), "a refused request keeps the code");
   });
 
   await check("the window asks for the link while any code is shown", () => {
