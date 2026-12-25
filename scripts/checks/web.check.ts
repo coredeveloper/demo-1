@@ -172,10 +172,13 @@ function prepare(...next: Script[]) {
   model = new MockLanguageModelV4({
     doStream: async ({ abortSignal }) => {
       const parts = (scripts.shift() ?? goodAnswer)(abortSignal);
+      // Like fetch: a refused request fails here and not inside the stream.
+      let first: IteratorResult<ModelPart> | null = await parts.next();
       return {
         stream: new ReadableStream<ModelPart>({
           async pull(controller) {
-            const { done, value } = await parts.next();
+            const { done, value } = first ?? (await parts.next());
+            first = null;
             if (done) controller.close();
             else controller.enqueue(value);
           },
@@ -580,6 +583,7 @@ async function checkWindow() {
     return {
       status: chat.status,
       error: chat.error?.message ?? "",
+      errorName: chat.error?.name,
       text: last?.role === "assistant" ? last.parts.map((p) => (p.type === "text" ? p.text : "")).join("") : "",
     };
   };
@@ -592,13 +596,25 @@ async function checkWindow() {
     const shown = await askInBrowser(agentRoute.POST);
     assert.equal(shown.status, "error");
     assert.equal(shown.text, "Half an ");
+    assert.equal(shown.errorName, "Error");
     assert.match(shownError(shown.error), ONE_SENTENCE);
   });
 
   await check("a refused request shows the text of the field error", async () => {
     const shown = await askInBrowser(async () => Response.json({ error: "Please wait." }, { status: 429 }));
-    assert.equal(shown.status, "error");
+    assert.deepEqual([shown.status, shown.errorName], ["error", "Error"]);
     assert.equal(shownError(shown.error), "Please wait.");
+  });
+
+  // The window shows a text only for the name Error, otherwise the general sentence.
+  await check("errors of the browser and the SDK have another name than texts of the server", async () => {
+    const offline = await askInBrowser(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    assert.deepEqual([offline.status, offline.errorName], ["error", "TypeError"]);
+    const garbled = await askInBrowser(async () => new Response('data: {"raw":"json"}\n\n'));
+    assert.equal(garbled.status, "error");
+    assert.match(garbled.errorName ?? "", /^AI_/);
   });
 
   await check("shownError handles JSON and plain text, and never shows raw JSON or HTML", () => {
@@ -614,6 +630,7 @@ async function checkWindow() {
     assert.ok(!dock.includes("teams.microsoft.com"), "install link");
     assert.ok(!/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/i.test(dock), "an ID in the file");
     assert.ok(dock.includes("process.env.NEXT_PUBLIC_TEAMS_INSTALL_URL"), "setting");
+    assert.ok(dock.includes("shownError(error.message)"), "error text");
     assert.ok(!dock.includes("webId="), "web ID in the address");
     assert.ok(dock.includes('"x-web-id"'), "header");
   });
