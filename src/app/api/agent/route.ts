@@ -7,8 +7,8 @@
  * two surfaces share one conversation (see src/lib/agent/memory.ts).
  *
  * Abuse guards (this is a public endpoint driving a paid model):
- * - only role and text of the client's messages are used, never its system
- *   messages, tool results or provider data;
+ * - only role and text of the client's messages are used, and ID and time of its
+ *   questions, never its system messages, tool results or provider data;
  * - only `web-<uuid>` is a thread key, so no Teams conversation can be opened;
  * - a request limit per address, checked before the body is read;
  * - a size limit for the body;
@@ -39,6 +39,7 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_LIMIT_MS = 120_000;
 
 export async function POST(req: Request) {
+  const receivedAt = Date.now();
   if (process.env.AGENT_API_KEY) {
     if (req.headers.get("authorization") !== `Bearer ${process.env.AGENT_API_KEY}`) {
       return NextResponse.json({ error: "unauthorized" }, { status: 401 });
@@ -77,7 +78,7 @@ export async function POST(req: Request) {
   const run = async (): Promise<ReadableStream<UIMessageChunk>> =>
     createAgentUIStream({
       agent: buildAgent("web", userTag(ip)),
-      uiMessages: joinChats(stored, clientMessages),
+      uiMessages: joinChats(stored, clientMessages, receivedAt),
       abortSignal: req.signal,
       timeout: RUN_LIMIT_MS,
       sendReasoning: false,
@@ -93,7 +94,7 @@ export async function POST(req: Request) {
         if (!threadKey || failed || isAborted || finishReason !== "stop" || !answer) return;
         const now = Date.now();
         await appendThread(threadKey, [
-          { role: "user", text: textOf(question), surface: "web", at: now },
+          { role: "user", text: textOf(question), surface: "web", at: now, id: question.id || undefined },
           { role: "assistant", text: answer, surface: "web", at: now },
         ]);
       },

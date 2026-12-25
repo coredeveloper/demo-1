@@ -18,7 +18,14 @@ import { DefaultChatTransport } from "ai";
 import type { UIMessage } from "ai";
 import { Check, ExternalLink, Link2, Send, Sparkles, X } from "lucide-react";
 import { userMessageFor } from "@/lib/agent/errors";
-import { chatRequest, isWebId, shownError } from "@/lib/agent/web-input";
+import {
+  chatRequest,
+  isWebId,
+  pairingAfter,
+  requestPairCode,
+  shownError,
+  type Pairing,
+} from "@/lib/agent/web-input";
 import { cn } from "@/lib/utils";
 import { ChartBlock, parseChartSpec } from "./chart-block";
 import { useFinPersona } from "./persona-provider";
@@ -109,7 +116,7 @@ function Dock({ webId }: { webId: string }) {
       if (question) {
         // Busy → prefill so nothing races the in-flight run; idle → send now.
         if (status === "submitted" || status === "streaming") setInput(question);
-        else void sendMessage({ text: question });
+        else void sendMessage({ text: question, metadata: { at: Date.now() } });
       }
       setTimeout(() => inputRef.current?.focus(), 300);
     };
@@ -117,15 +124,16 @@ function Dock({ webId }: { webId: string }) {
     return () => window.removeEventListener("ph-open-dock", onOpen);
   }, [status, sendMessage]);
 
+  /** False when nothing was sent. */
   const ask = (text: string) => {
     const q = text.trim();
-    if (!q || busy) return;
-    void sendMessage({ text: q });
+    if (!q || busy) return false;
+    void sendMessage({ text: q, metadata: { at: Date.now() } });
+    return true;
   };
 
   const send = () => {
-    ask(input);
-    setInput("");
+    if (ask(input)) setInput("");
     inputRef.current?.focus();
   };
 
@@ -260,9 +268,9 @@ function Dock({ webId }: { webId: string }) {
 /* ── pairing row: link this browser's thread to a Teams user ───────── */
 
 function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
-  const [paired, setPaired] = useState<string | null>(null);
-  const [code, setCode] = useState<string | null>(null);
+  const [pairing, setPairing] = useState<Pairing>({});
   const [requesting, setRequesting] = useState(false);
+  const { link, code, error } = pairing;
 
   // Check pairing state when the dock opens; poll while a code is showing.
   useEffect(() => {
@@ -271,64 +279,56 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
     const check = async () => {
       try {
         const res = await fetch("/api/pair", { headers: { "x-web-id": webId } });
-        const json = (await res.json()) as { paired?: boolean; teamsName?: string };
-        if (!stop && json.paired) {
-          setPaired(json.teamsName ?? "Teams");
-          // A linked browser asked for this code to link again, so it still needs it.
-          if (!paired) setCode(null);
-        }
-        // The Teams chat is linked to another browser now. An error reply has no `paired`.
-        if (!stop && json.paired === false) setPaired(null);
+        const answer = await res.json();
+        if (!stop) setPairing((before) => pairingAfter(before, answer));
       } catch {
         /* transient */
       }
     };
     void check();
-    const timer = code && !paired ? setInterval(check, 4000) : null;
+    const timer = code ? setInterval(check, 4000) : null;
     return () => {
       stop = true;
       if (timer) clearInterval(timer);
     };
-  }, [dockOpen, code, paired, webId]);
+  }, [dockOpen, code, webId]);
 
   // An old code disappears, and the button for a new one comes back.
   useEffect(() => {
     if (!code) return;
-    const timer = setTimeout(() => setCode(null), CODE_TTL_MS);
+    const timer = setTimeout(
+      () => setPairing((before) => ({ ...before, code: undefined })),
+      CODE_TTL_MS,
+    );
     return () => clearTimeout(timer);
   }, [code]);
 
   const requestCode = async () => {
     setRequesting(true);
-    try {
-      const res = await fetch("/api/pair", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ webId }),
-      });
-      const json = (await res.json()) as { code?: string };
-      if (json.code) setCode(json.code);
-    } finally {
-      setRequesting(false);
-    }
+    const answer = await requestPairCode(webId);
+    setPairing(({ link }) => ({ link, ...answer }));
+    setRequesting(false);
   };
 
   const pairButton = (
-    <button
-      type="button"
-      onClick={requestCode}
-      disabled={requesting}
-      className="inline-flex items-center gap-1 rounded-md border border-ph-gray-200 px-2 py-1 font-medium text-ph-gray-700 hover:border-ph-primary hover:text-ph-primary disabled:opacity-50"
-    >
-      <Link2 className="h-3 w-3" /> {paired ? "Pair with Teams again" : "Pair with Teams"}
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={requestCode}
+        disabled={requesting}
+        className="inline-flex items-center gap-1 rounded-md border border-ph-gray-200 px-2 py-1 font-medium text-ph-gray-700 hover:border-ph-primary hover:text-ph-primary disabled:opacity-50"
+      >
+        <Link2 className="h-3 w-3" /> {link ? "Pair with Teams again" : "Pair with Teams"}
+      </button>
+      {error && <span className="text-ph-burgundy">{error}</span>}
+    </>
   );
 
   // The Teams chat can be linked to another browser by now, so a new code stays possible.
-  if (paired && !code) {
+  if (link && !code) {
     return (
       <div className="mb-2.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[#2E7D5B]">
-        <Check className="h-3 w-3" /> Linked to <strong>{paired}</strong> in Teams — one
+        <Check className="h-3 w-3" /> Linked to <strong>{link.teamsName}</strong> in Teams — one
         conversation across both. {pairButton}
       </div>
     );

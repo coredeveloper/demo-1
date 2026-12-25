@@ -29,6 +29,10 @@ export function isWebThreadKey(raw: unknown): raw is string {
 
 const MAX_MESSAGES = 20;
 const MAX_CHARS = 8000;
+const MAX_ID_CHARS = 64;
+
+/** Only questions have an ID and the time when they were sent. An answer belongs to the question before it. */
+type ChatMessage = UIMessage<{ at?: number }>;
 
 export function textOf({ parts, content }: { parts?: unknown; content?: unknown }): string {
   const text = Array.isArray(parts)
@@ -41,24 +45,32 @@ function cutText(text: string): string {
   return text.trim().slice(0, MAX_CHARS).trimEnd();
 }
 
-function textMessage(id: string, role: "user" | "assistant", text: string): UIMessage {
+/** Without an ID it is "", because the SDK wants a text there. */
+function textMessage(role: "user" | "assistant", text: string, id = ""): ChatMessage {
   return { id, role, parts: [{ type: "text", text }] };
 }
 
 /**
- * Builds new messages from role and text, for UI messages and for plain
- * { role, content }. System messages, tool results, reasoning and provider data
- * from a browser could be forged, so they are dropped.
+ * Builds new messages from role and text, and from ID and time of a question,
+ * for UI messages and for plain { role, content }. System messages, tool results,
+ * reasoning and provider data from a browser could be forged, so they are dropped.
  */
-export function cleanMessages(raw: unknown): UIMessage[] {
+export function cleanMessages(raw: unknown): ChatMessage[] {
   if (!Array.isArray(raw)) return [];
-  return raw
-    .flatMap((m, i) => {
+  const messages = raw
+    .flatMap((m): ChatMessage[] => {
       if (m?.role !== "user" && m?.role !== "assistant") return [];
       const text = cutText(textOf(m));
-      return text ? [textMessage(`m-${i}`, m.role, text)] : [];
+      if (!text) return [];
+      if (m.role === "assistant") return [textMessage(m.role, text)];
+      const id = typeof m.id === "string" && m.id.length <= MAX_ID_CHARS ? m.id : "";
+      const at = m.metadata?.at;
+      return [{ ...textMessage(m.role, text, id), ...(Number.isFinite(at) && { metadata: { at } }) }];
     })
     .slice(-MAX_MESSAGES);
+  // The question of these answers was cut off.
+  while (messages[0]?.role === "assistant") messages.shift();
+  return messages;
 }
 
 /** The mark that withClearErrors puts on an answer. Only the chat window reads it. */
@@ -91,34 +103,29 @@ export function chatRequest({ body, messages }: { body?: object; messages: UIMes
 }
 
 /**
- * One conversation from the stored thread and the messages of the window, both
- * at most MAX_MESSAGES long. The thread keeps its order, because it can have
- * newer messages from Teams. What only the window has (failed questions, partial
- * answers) stays behind the window message before it. The new question is last.
+ * One conversation from the stored thread and the messages of the window, sorted
+ * by time, because both can have messages that the other one does not have. A
+ * stored question is left out of the window messages, together with its answer.
+ * The clock of a browser can be wrong: the new question was sent when the request
+ * arrived, so this difference is added to all window times.
  */
-export function joinChats(stored: StoredMsg[], fromWindow: UIMessage[]): UIMessage[] {
-  const groups = new Map<number, UIMessage[]>(); // by place in the stored thread
-  const unplaced: UIMessage[] = [];
-  let group = unplaced;
+export function joinChats(stored: StoredMsg[], fromWindow: ChatMessage[], receivedAt: number): UIMessage[] {
+  const clockError = receivedAt - (fromWindow.at(-1)?.metadata?.at ?? receivedAt);
+  const chat = stored.map((m) => ({ at: m.at, message: textMessage(m.role, m.text) }));
+  let at = receivedAt;
+  let isStored = false;
   for (const message of fromWindow.slice(0, -1)) {
-    const text = textOf(message);
-    const place = stored.findIndex(
-      (m, i) => !groups.has(i) && m.surface === "web" && m.role === message.role && cutText(m.text) === text,
-    );
-    if (place < 0) {
-      group.push(message);
-    } else {
-      group = [...unplaced.splice(0), message];
-      groups.set(place, group);
+    if (message.role === "user") {
+      const { id, metadata } = message;
+      at = metadata?.at === undefined ? receivedAt : metadata.at + clockError;
+      isStored = stored.some(
+        (m) => m.role === "user" && m.surface === "web" && (id ? m.id === id : m.text === textOf(message)),
+      );
     }
+    if (!isStored) chat.push({ at, message });
   }
-  const thread = stored.flatMap((m, i) => groups.get(i) ?? [textMessage(`h-${i}`, m.role, m.text)]);
-
-  // Only when both have nothing in common. An answered question is stored, so when
-  // it is missing in a full thread, it is older than all messages there.
-  const isOlder = stored.length >= MAX_MESSAGES && unplaced.some((m) => m.role === "assistant");
-  const earlier = isOlder ? [...unplaced, ...thread] : [...thread, ...unplaced];
-  return [...earlier, ...fromWindow.slice(-1)];
+  chat.sort((a, b) => a.at - b.at);
+  return [...chat.map(({ message }) => message), ...fromWindow.slice(-1)];
 }
 
 /* ── answer to the browser ─────────────────────────────────────────── */
@@ -206,18 +213,26 @@ export function pairingAfter(
   before: Pairing,
   answer: { paired?: boolean; teamsName?: string; pairedAt?: number },
 ): Pairing {
+  // The Teams chat is linked to another browser now.
   if (answer.paired === false) return { ...before, link: null };
-  if (!answer.paired) return before;
+  if (!answer.paired) return before; // an error reply
   const link = { teamsName: answer.teamsName ?? "Teams", pairedAt: answer.pairedAt ?? 0 };
-  return { ...before, link, code: before.link ? before.code : undefined };
+  // A linked browser can show a code too. Only a new link means that the code was used.
+  const isUsed = before.link !== undefined && before.link?.pairedAt !== link.pairedAt;
+  return { ...before, link, code: isUsed ? undefined : before.code };
 }
 
+/** A new pairing code, or the sentence that tells the user why there is none. */
 export async function requestPairCode(webId: string): Promise<Pick<Pairing, "code" | "error">> {
-  const res = await fetch("/api/pair", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ webId }),
-  });
-  const { code } = (await res.json()) as { code?: string };
-  return code ? { code } : {};
+  try {
+    const res = await fetch("/api/pair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ webId }),
+    });
+    const text = await res.text();
+    return res.ok ? { code: JSON.parse(text).code } : { error: shownError(text) };
+  } catch (error) {
+    return { error: userMessageFor(error) };
+  }
 }
