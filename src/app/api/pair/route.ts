@@ -3,9 +3,9 @@
  *
  * POST { webId } → { code, ttlSeconds }   The dock shows the code; the user
  *                                          sends `pair <code>` to the Teams bot.
- * GET  x-web-id: <web id> → { paired, teamsName? }  The dock polls this while
- *                                          waiting. A header, because addresses
- *                                          end up in access logs.
+ * GET  x-web-id: <web id> → { paired, teamsName?, pairedAt? }  The dock polls
+ *                                          this while waiting. A header, because
+ *                                          addresses end up in access logs.
  */
 import { NextResponse } from "next/server";
 import { createPairCode, getPairInfoForWeb } from "@/lib/agent/memory";
@@ -67,6 +67,8 @@ export async function GET(req: Request) {
   }
   const info = await getPairInfoForWeb(webId);
   return NextResponse.json(
-    info ? { paired: true, teamsName: info.teamsName } : { paired: false },
+    info
+      ? { paired: true, teamsName: info.teamsName, pairedAt: info.pairedAt }
+      : { paired: false },
   );
 }

@@ -21,13 +21,18 @@ import {
 } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { z } from "zod";
+import { userMessageFor } from "../../src/lib/agent/errors";
 import {
   chatRequest,
   cleanMessages,
   isWebId,
   isWebThreadKey,
+  pairingAfter,
+  requestPairCode,
   shownError,
+  textOf,
   withClearErrors,
+  type Pairing,
 } from "../../src/lib/agent/web-input";
 
 const report = console.error.bind(console);
@@ -52,6 +57,7 @@ async function check(name: string, run: () => void | Promise<void>) {
 
 const WEB_ID = "00000000-0000-4000-8000-000000000001";
 const KEY = `web-${WEB_ID}`;
+const PAIRED_AT = 1_766_620_800_000;
 const ONE_SENTENCE = /^[A-Z][^.!?]{20,}\.$/;
 
 /* ── scripted model and fake memory behind the real routes ─────────── */
@@ -68,7 +74,7 @@ let model = new MockLanguageModelV4();
 let startError: Error | null = null;
 let userKey: string | undefined;
 
-type Saved = { role: string; text: string; surface: string };
+type Saved = { role: string; text: string; surface: string; at: number; id?: string };
 let stored: Saved[] = [];
 let saved: { key: string; msgs: Saved[] }[] = [];
 let loaded: string[] = [];
@@ -106,7 +112,7 @@ const fakes: Record<string, object> = {
       return { code: "ABC234", ttlSeconds: 600 };
     },
     getPairInfoForWeb: async (webId: string) =>
-      webId === WEB_ID ? { teamsName: "Test user", pairedAt: 0 } : null,
+      webId === WEB_ID ? { teamsName: "Test user", pairedAt: PAIRED_AT } : null,
   },
 };
 
@@ -333,34 +339,58 @@ async function checkInput() {
     ]);
   });
 
-  await check("25 messages become the last 20, and a very long one is cut", async () => {
+  await check("a question keeps its ID and its time, everything else is dropped", () => {
+    const parts = [{ type: "text", text: "Text" }];
+    const from = (role: string, id: unknown, metadata: unknown) => ({ id, role, metadata, parts });
+    assert.deepEqual(
+      cleanMessages([
+        from("user", "x".repeat(64), { at: PAIRED_AT, note: "forged" }),
+        from("assistant", "a1", { at: PAIRED_AT }),
+        from("user", "x".repeat(65), { at: String(PAIRED_AT) }),
+        from("user", 5, { at: Infinity }),
+        from("user", "q4", null),
+      ]),
+      [
+        { id: "x".repeat(64), role: "user", parts, metadata: { at: PAIRED_AT } },
+        { id: "", role: "assistant", parts },
+        { id: "", role: "user", parts },
+        { id: "", role: "user", parts },
+        { id: "q4", role: "user", parts },
+      ],
+    );
+  });
+
+  await check("of 25 messages the last 20 stay, without an answer whose question was cut off", async () => {
     const many = Array.from({ length: 25 }, (_, i) => ({
       role: i % 2 ? "assistant" : "user",
       content: `Message ${i}`,
     }));
     many[24].content = "x".repeat(9000);
     const clean = cleanMessages(many);
-    assert.equal(clean.length, 20);
-    assert.deepEqual(clean[0].parts, [{ type: "text", text: "Message 5" }]);
+    assert.equal(clean.length, 19);
+    assert.deepEqual(clean[0].parts, [{ type: "text", text: "Message 6" }]);
 
     prepare();
     await readParts(await post({ messages: many }));
     const input = modelInput();
-    assert.equal(input.length, 20);
-    assert.equal(input[19].content[0].text.length, 8000);
+    assert.equal(input.length, 19);
+    assert.equal(input[18].content[0].text.length, 8000, "a very long message is cut");
   });
 
-  await check("stored turns are added once, also when the browser sends a cut copy", async () => {
+  await check("stored turns are added once, also when the caller sends no IDs and a question is cut", async () => {
     const long = "y".repeat(9000);
     stored = [
-      { role: "user", text: "From Teams?", surface: "teams" },
-      { role: "assistant", text: long, surface: "web" },
+      { role: "user", text: "From Teams?", surface: "teams", at: 1 },
+      { role: "assistant", text: "Yes.", surface: "teams", at: 1 },
+      { role: "user", text: long.slice(0, 8000), surface: "web", at: 2 },
+      { role: "assistant", text: long, surface: "web", at: 2 },
     ];
     try {
       prepare();
       await readParts(
         await post({
           messages: [
+            { role: "user", content: long },
             { role: "assistant", content: long },
             { role: "user", content: "Question?" },
           ],
@@ -372,7 +402,7 @@ async function checkInput() {
     }
     assert.deepEqual(
       modelInput().map((m) => [m.role, m.content[0].text.length]),
-      [["user", 11], ["assistant", 8000], ["user", 9]],
+      [["user", 11], ["assistant", 4], ["user", 8000], ["assistant", 9000], ["user", 9]],
     );
   });
 }
@@ -667,8 +697,8 @@ async function checkWindow() {
         ],
       },
     ]).flat();
-    const texts = earlier.map((m) => m.parts.map((p) => (p.type === "text" ? p.text : "")).join(""));
-    stored = texts.slice(-20).map((text, i) => ({ role: i % 2 ? "assistant" : "user", text, surface: "web" }));
+    const texts = earlier.map(textOf);
+    stored = earlier.slice(-20).map((m, i) => ({ id: m.id, role: m.role, text: textOf(m), surface: "web", at: i }));
     let body = "";
     try {
       prepare();
@@ -677,11 +707,11 @@ async function checkWindow() {
         return agentRoute.POST(req);
       }, earlier);
       const sent = JSON.parse(body) as { threadKey?: string; messages: UIMessage[] };
-      assert.equal(sent.messages.length, 20, "messages in the request");
+      assert.equal(sent.messages.length, 19, "messages in the request, without the answer whose question was cut off");
       assert.ok(sent.messages.every((m) => m.parts.every((p) => p.type === "text")), "parts without text");
       assert.ok(body.length < 5_000, `the request has ${body.length} characters`);
       assert.equal(sent.threadKey, KEY);
-      // The browser has 19 of the 20 stored messages, so only one is added.
+      // 18 of the 20 stored messages are in the request too, and none may appear twice.
       assert.deepEqual(modelInput().map((m) => m.content[0].text), [...texts.slice(-20), "Question?"]);
       assert.deepEqual([shown.status, shown.text, shown.messages.length], ["ready", "Full answer.", 32]);
       assert.deepEqual(shown.messages.slice(0, 30), earlier);
@@ -779,9 +809,45 @@ async function checkWindow() {
     assert.ok(dock.includes("Pair with Teams again"), "button of a linked browser");
   });
 
-  await check("the window removes the label when the server says that there is no link", () => {
+  await check("the window sends the time with every question", () => {
     const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
-    assert.ok(dock.includes("json.paired === false) setPaired(null);"));
+    const calls = dock.match(/sendMessage\(.*/g) ?? [];
+    assert.equal(calls.length, 2, "places that send a question");
+    // joined.check.ts tests what newQuestion does.
+    for (const call of calls) assert.match(call, /^sendMessage\(newQuestion\(\w+\)\);$/);
+  });
+
+  await check("a text that was not sent stays in the field", () => {
+    const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
+    assert.ok(dock.includes("if (!q || busy) return false;"), "nothing is sent during a running answer");
+    assert.ok(dock.includes('if (ask(input)) setInput("");'), "the field is emptied only after sending");
+    assert.equal(dock.split('setInput("")').length - 1, 1, "places that empty the field");
+  });
+
+  await check("a new link removes the code and shows the label, a lost link removes only the label", () => {
+    const code = "ABC234";
+    const link = { teamsName: "Test user", pairedAt: PAIRED_AT };
+    const newLink = { teamsName: "Other user", pairedAt: PAIRED_AT + 1 };
+    type Answer = Parameters<typeof pairingAfter>[1];
+    const cases: [name: string, before: Pairing, answer: Answer, after: Pairing][] = [
+      ["a browser gets its first link", { link: null, code }, { paired: true, ...link }, { link }],
+      ["a linked browser gets a new link", { link, code }, { paired: true, ...newLink }, { link: newLink }],
+      ["a linked browser waits for a new link", { link, code }, { paired: true, ...link }, { link, code }],
+      ["the first answer comes after the code", { code }, { paired: true, ...link }, { link, code }],
+      ["a linked browser loses its link", { link, code }, { paired: false }, { link: null, code }],
+      ["a browser waits for its first link", { link: null, code }, { paired: false }, { link: null, code }],
+      ["an error reply", { link, code }, JSON.parse('{"error":"Please wait."}'), { link, code }],
+    ];
+    for (const [name, before, answer, after] of cases) {
+      const result = pairingAfter(before, answer);
+      assert.deepEqual([result.link, result.code], [after.link, after.code], name);
+    }
+  });
+
+  await check("the window asks for the link while any code is shown", () => {
+    const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
+    assert.ok(dock.includes("const timer = code ? setInterval(check, 4000) : null;"), "every 4 seconds");
+    assert.ok(dock.includes("setPairing((before) => pairingAfter(before, answer))"), "uses the answer");
   });
 }
 
@@ -921,6 +987,43 @@ async function checkPairing() {
     }
   });
 
+  await check("the window gets a code, or one sentence that tells why there is none", async () => {
+    const realFetch = globalThis.fetch;
+    const askForCode = async (respond: (req: Request) => Promise<Response>) => {
+      globalThis.fetch = (async (path: unknown, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        headers.set("x-forwarded-for", "203.0.113.11");
+        return respond(new Request(`https://demo.example${path}`, { ...init, headers }));
+      }) as typeof fetch;
+      try {
+        return await requestPairCode(WEB_ID);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    };
+    assert.deepEqual(await askForCode(pairRoute.POST), { code: "ABC234" });
+
+    pairingWorks = false;
+    const notStored = await askForCode(pairRoute.POST);
+    pairingWorks = true;
+    assert.deepEqual(notStored, { error: "Pairing is not available right now — try again in a few minutes." });
+
+    for (let i = 3; i <= 10; i++) await askForCode(pairRoute.POST);
+    const tooMany = await askForCode(pairRoute.POST);
+    assert.deepEqual(tooMany, { error: "Too many pairing codes — try again in a few minutes." });
+
+    const offline = await askForCode(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const platformPage = await askForCode(async () => new Response("<!DOCTYPE html><p>", { status: 502 }));
+    const general = { error: userMessageFor(undefined) };
+    assert.deepEqual([offline, platformPage], [general, general]);
+
+    const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
+    assert.ok(dock.includes("await requestPairCode(webId)"), "the window uses it");
+    assert.ok(dock.includes("{error && <span"), "the window shows the sentence");
+  });
+
   await check("request 11 for a code is refused", async () => {
     for (let i = 1; i <= 10; i++) {
       assert.equal((await pair(good, `198.51.100.${i}, 203.0.113.8`)).status, 200, `request ${i}`);
@@ -950,7 +1053,7 @@ async function checkPairing() {
       );
     const paired = await state(WEB_ID);
     assert.equal(paired.status, 200);
-    assert.deepEqual(await paired.json(), { paired: true, teamsName: "Test user" });
+    assert.deepEqual(await paired.json(), { paired: true, teamsName: "Test user", pairedAt: PAIRED_AT });
     const other = await state("00000000-0000-4000-8000-000000000002");
     assert.deepEqual(await other.json(), { paired: false });
     assert.equal((await state(undefined, `?webId=${WEB_ID}`)).status, 400);

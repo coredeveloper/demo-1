@@ -26,6 +26,8 @@ export type StoredMsg = {
   text: string;
   surface: "web" | "teams";
   at: number;
+  /** Only for questions from the web chat: the ID that the window gave them. */
+  id?: string;
 };
 
 const CAP = 20;
@@ -290,6 +292,7 @@ export async function resolvePairCode(code: string): Promise<string | null> {
 /**
  * Throws when the pairing was not stored. The link is written last, so a
  * refused write never leaves a new link that the user was not told about.
+ * The browser then gets its earlier label back.
  */
 export async function savePairing(
   teamsUserId: string,
@@ -297,26 +300,37 @@ export async function savePairing(
   teamsName?: string,
 ): Promise<void> {
   const pairedAt = Date.now();
-  let earlier = null as TeamsMapping | null;
-  const stored =
-    (await updateJson<WebPairInfo>(hashed("rmap", webId), () => ({
-      teamsName: teamsName ?? "Teams user",
-      pairedAt,
-    }))) &&
+  const newLink: TeamsMapping = { webId, pairedAt };
+  // After a lost answer the file already has the new value, so keep the one before it.
+  let earlierLabel = null as WebPairInfo | null;
+  let earlierLink = null as TeamsMapping | null;
+  const hasLabel = await updateJson<WebPairInfo>(hashed("rmap", webId), (label) => {
+    if (label?.pairedAt !== pairedAt) earlierLabel = label;
+    return { teamsName: teamsName ?? "Teams user", pairedAt };
+  });
+  const hasLink =
+    hasLabel &&
     (await updateJson<TeamsMapping>(hashed("map", teamsUserId), (link) => {
-      // After a lost answer this is the new link itself, so keep the one before it.
-      if (link?.webId !== webId) earlier = link;
-      return { webId, pairedAt };
+      if (link?.webId !== webId) earlierLink = link;
+      return newLink;
     }));
-  if (!stored) throw new Error("the pairing was not stored");
-  if (earlier) await removeLabel(earlier);
+  if (!hasLink) {
+    if (hasLabel) await removeLabel(newLink, earlierLabel);
+    throw new Error("the pairing was not stored");
+  }
+  if (earlierLink) await removeLabel(earlierLink);
 }
 
-/** The browser of this link is not linked any more, unless another Teams user paired it later. */
-async function removeLabel(link: TeamsMapping): Promise<void> {
+/**
+ * The browser of this link is not linked any more, unless another Teams user
+ * paired it later. `earlier` is the label to put back.
+ */
+async function removeLabel(link: TeamsMapping, earlier: WebPairInfo | null = null): Promise<void> {
   const path = hashed("rmap", link.webId);
   const label = await readJson<WebPairInfo>(path);
-  if (label.state === "ok" && label.value.pairedAt === link.pairedAt) await deleteJson(path, label.etag);
+  if (label.state !== "ok" || label.value.pairedAt !== link.pairedAt) return;
+  if (earlier) await writeJson(path, earlier, label.etag);
+  else await deleteJson(path, label.etag);
 }
 
 /** What the dock shows once its browser id has been paired from Teams. */
