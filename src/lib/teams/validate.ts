@@ -14,7 +14,13 @@
  * the Bot Connector sent it to this bot, serviceurl and endorsement tie it to
  * Teams. The tenant is what Teams reports, no claim repeats it.
  */
-import { createRemoteJWKSet, jwtVerify, type JSONWebKeySet, type JWTVerifyGetKey } from "jose";
+import {
+  createRemoteJWKSet,
+  errors,
+  jwtVerify,
+  type JSONWebKeySet,
+  type JWTVerifyGetKey,
+} from "jose";
 
 const OPENID_CONFIG_URL =
   "https://login.botframework.com/v1/.well-known/openidconfiguration";
@@ -47,6 +53,14 @@ function endorsedForTeams(keys: JWTVerifyGetKey, kid: string | undefined): boole
   const { jwks: read } = keys as { jwks?: () => JSONWebKeySet | undefined };
   const key = read?.()?.keys.find((k) => k.kid === kid) as { endorsements?: string[] } | undefined;
   return key?.endorsements?.includes(CHANNEL) ?? false;
+}
+
+/** The reason goes into the log. The messages of jose can quote the token, and anyone can write one. */
+function describeTokenError(error: unknown): string {
+  if (error instanceof errors.JWTClaimValidationFailed || error instanceof errors.JWTExpired) {
+    return `${error.code} ${error.claim}`;
+  }
+  return error instanceof errors.JOSEError ? error.code : "the token could not be checked";
 }
 
 export type ValidationResult = { ok: true } | { ok: false; reason: string };
@@ -106,6 +120,6 @@ export async function validateTeamsRequest(
     }
     return { ok: true };
   } catch (e) {
-    return { ok: false, reason: e instanceof Error ? e.message : "invalid token" };
+    return { ok: false, reason: describeTokenError(e) };
   }
 }

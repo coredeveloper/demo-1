@@ -21,6 +21,7 @@ import {
 } from "@/lib/agent/memory";
 import { userTag } from "@/lib/client-ip";
 import { rateLimited } from "@/lib/rate-limit";
+import { readBody } from "@/lib/read-body";
 import { sendActivity, TeamsStreamer } from "@/lib/teams/connector";
 import { describeError, runAnswer } from "@/lib/teams/run";
 import { botConfigured, connectorToken } from "@/lib/teams/token";
@@ -32,6 +33,8 @@ export const dynamic = "force-dynamic";
 // On a restart the server waits for after(), but App Service stops it after
 // 120 seconds. The rest is for the final message.
 const RUN_LIMIT_MS = 110_000;
+
+const MAX_BODY_BYTES = 256 * 1024;
 
 type TeamsActivity = {
   type?: string;
@@ -90,10 +93,11 @@ async function pair(code: string, userId: string, name?: string): Promise<string
       return "That pairing code isn't valid anymore — codes are single-use and expire after 10 minutes. Generate a fresh one from the dashboard's assistant and try again.";
     }
     await savePairing(userId, webId, name);
-    return "✅ **Linked.** Your web dashboard chat and this Teams chat are now one conversation — ask here, continue there, and back.";
+    // Somebody else could have sent this code to the user.
+    return "✅ **Linked.** Whoever uses the browser with this code can now see this chat, and you can continue it there. Not your own browser? Then choose **Pair with Teams** in your own browser and send me that code. After that, the other browser gets nothing new.";
   } catch (e) {
     console.error("teams pairing failed:", describeError(e));
-    return "The link could not be saved, so your web and Teams chats are still separate. Generate a fresh code from the dashboard's assistant and try again.";
+    return "The new link could not be saved. Generate a fresh code from the dashboard's assistant and try again.";
   }
 }
 
@@ -160,7 +164,9 @@ async function handleMessage(activity: TeamsActivity) {
 }
 
 export async function POST(req: Request) {
-  const activity = (await req.json().catch(() => null)) as TeamsActivity | null;
+  const { json, tooLarge } = await readBody(req, MAX_BODY_BYTES);
+  if (tooLarge) return tooLarge;
+  const activity = json as TeamsActivity | null | undefined;
   if (typeof activity !== "object" || activity === null) {
     return new Response("invalid activity payload", { status: 400 });
   }

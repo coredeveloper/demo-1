@@ -12,26 +12,27 @@ import { createPairCode, getPairInfoForWeb } from "@/lib/agent/memory";
 import { isWebId } from "@/lib/agent/web-input";
 import { clientIp } from "@/lib/client-ip";
 import { rateLimited } from "@/lib/rate-limit";
+import { readBody } from "@/lib/read-body";
 
 export const runtime = "nodejs";
 
-const RATE_LIMIT = { windowMs: 10 * 60_000, max: 10 };
+const WINDOW_MS = 10 * 60_000;
+const MAX_CODES = 10;
+/** The dock asks every 4 seconds while it shows a code. */
+const MAX_STATE_REQUESTS = 300;
+const MAX_BODY_BYTES = 16 * 1024;
 
 export async function POST(req: Request) {
-  if (rateLimited("pair", clientIp(req), RATE_LIMIT.max, RATE_LIMIT.windowMs)) {
+  if (rateLimited("pair", clientIp(req), MAX_CODES, WINDOW_MS)) {
     return NextResponse.json(
       { error: "Too many pairing codes — try again in a few minutes." },
       { status: 429 },
     );
   }
 
-  let body: { webId?: unknown } | null = null;
-  try {
-    body = await req.json();
-  } catch {
-    /* handled below */
-  }
-  const webId = body?.webId;
+  const { json, tooLarge } = await readBody(req, MAX_BODY_BYTES);
+  if (tooLarge) return tooLarge;
+  const webId = (json as { webId?: unknown } | null | undefined)?.webId;
   if (!isWebId(webId)) {
     return NextResponse.json({ error: "POST { webId }" }, { status: 400 });
   }
@@ -53,6 +54,13 @@ export async function POST(req: Request) {
 }
 
 export async function GET(req: Request) {
+  if (rateLimited("pair", `state ${clientIp(req)}`, MAX_STATE_REQUESTS, WINDOW_MS)) {
+    return NextResponse.json(
+      { error: "Too many requests — try again in a few minutes." },
+      { status: 429 },
+    );
+  }
+
   const webId = req.headers.get("x-web-id");
   if (!isWebId(webId)) {
     return NextResponse.json({ error: "GET with header x-web-id" }, { status: 400 });

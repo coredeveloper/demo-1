@@ -2,7 +2,13 @@
  * One run of the agent, turned into exactly one final Teams message.
  */
 import type { TextStreamPart, ToolSet } from "ai";
-import { AgentTimeoutError, errorKind, finishMessage, userMessageFor } from "@/lib/agent/errors";
+import {
+  AgentTimeoutError,
+  errorKind,
+  finishMessage,
+  NO_TEXT_MESSAGE,
+  userMessageFor,
+} from "@/lib/agent/errors";
 import { stripChartFences, type TeamsStreamer } from "./connector";
 
 /** For logs. SDK errors carry the whole request with the conversation, so never log the error itself. */
@@ -34,7 +40,7 @@ export async function runAnswer<TOOLS extends ToolSet>(
         reason = part.finishReason;
       }
     }
-    problem = finishMessage(reason);
+    problem = finishMessage(reason) ?? (full.trim() ? null : NO_TEXT_MESSAGE);
   } catch (e) {
     console.error("agent run failed:", describeError(e));
     problem = userMessageFor(e);
@@ -50,5 +56,5 @@ export async function runAnswer<TOOLS extends ToolSet>(
     await streamer.finish(userMessageFor(e));
     return;
   }
-  if (!problem && answer) await store(answer);
+  if (!problem) await store(answer);
 }

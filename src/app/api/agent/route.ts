@@ -11,6 +11,7 @@
  *   messages, tool results or provider data;
  * - only `web-<uuid>` is a thread key, so no Teams conversation can be opened;
  * - a request limit per address, checked before the body is read;
+ * - a size limit for the body;
  * - if AGENT_API_KEY is set, a matching bearer token is required (off by
  *   default so the open demo keeps working). The daily limit for model requests
  *   and the cost limit of the gateway are the backstop for everything else.
@@ -30,10 +31,12 @@ import {
 } from "@/lib/agent/web-input";
 import { clientIp, userTag } from "@/lib/client-ip";
 import { rateLimited } from "@/lib/rate-limit";
+import { readBody } from "@/lib/read-body";
 
 export const runtime = "nodejs";
 
 const RATE_LIMIT = { windowMs: 10 * 60_000, max: 30 };
+const MAX_BODY_BYTES = 1024 * 1024;
 const RUN_LIMIT_MS = 120_000;
 
 export async function POST(req: Request) {
@@ -51,12 +54,9 @@ export async function POST(req: Request) {
     );
   }
 
-  let body: { messages?: unknown; threadKey?: unknown } | null = null;
-  try {
-    body = await req.json();
-  } catch {
-    /* handled below */
-  }
+  const { json, tooLarge } = await readBody(req, MAX_BODY_BYTES);
+  if (tooLarge) return tooLarge;
+  const body = json as { messages?: unknown; threadKey?: unknown } | null | undefined;
   const clientMessages = cleanMessages(body?.messages);
   const question = clientMessages.at(-1);
   // After an assistant message the SDK would continue, and we would store, a text of the client.

@@ -39,6 +39,7 @@ const COST_ERROR = {
   message: "LLM cost quota is exceeded. Try again in 30 minutes and 36 seconds.",
 };
 const COST_TEXT = userMessageFor(COST_ERROR);
+const ONE_SENTENCE = /^[A-Z][^.!?]{20,}\.$/;
 
 let failures = 0;
 async function check(name: string, run: () => void | Promise<void>) {
@@ -128,11 +129,11 @@ async function checkValidation(keys: Keys) {
   // Every case differs from the accepted one in exactly one point.
   const refused: [name: string, reason: RegExp, token: TokenChanges | null, activity?: object][] = [
     ["a missing token", /bearer/, null],
-    ["a wrong key", /signature/, { signer: "stranger", kid: "teams" }],
-    ["an unknown key", /no applicable key/, { signer: "stranger" }],
-    ["a wrong audience", /"aud"/, { audience: OTHER }],
-    ["a wrong issuer", /"iss"/, { issuer: "https://issuer.example" }],
-    ["an expired token", /"exp"/, { expiresIn: -600 }],
+    ["a wrong key", /^ERR_JWS_SIGNATURE_VERIFICATION_FAILED$/, { signer: "stranger", kid: "teams" }],
+    ["an unknown key", /^ERR_JWKS_NO_MATCHING_KEY$/, { signer: "stranger" }],
+    ["a wrong audience", /^ERR_JWT_CLAIM_VALIDATION_FAILED aud$/, { audience: OTHER }],
+    ["a wrong issuer", /^ERR_JWT_CLAIM_VALIDATION_FAILED iss$/, { issuer: "https://issuer.example" }],
+    ["an expired token", /^ERR_JWT_EXPIRED exp$/, { expiresIn: -600 }],
     ["a token for another serviceUrl", /serviceUrl/, { serviceurl: "https://other.example/" }],
     ["another serviceUrl in the activity", /serviceUrl/, {}, { serviceUrl: "https://other.example/" }],
     ["a missing serviceUrl", /serviceUrl/, {}, { serviceUrl: undefined }],
@@ -366,10 +367,13 @@ async function checkRun() {
     });
   }
 
-  await check("an empty answer is one message and is not stored", async () => {
-    const { finals, stored } = await run(streamOf(finish("stop")));
-    assert.equal(finals.length, 1);
-    assert.deepEqual(stored, []);
+  await check("an answer without text is one clear sentence and is not stored", async () => {
+    for (const parts of [[], [text(" \n")]]) {
+      const { finals, stored } = await run(streamOf(...parts, finish("stop")));
+      assert.equal(finals.length, 1);
+      assert.match(finals[0], ONE_SENTENCE);
+      assert.deepEqual(stored, []);
+    }
   });
   await check("a failed store does not send a second message", async () => {
     const { finals } = await run(streamOf(text("Answer"), finish("stop")), { storeFails: true });
@@ -416,6 +420,7 @@ function fakeModule(path: string, exports: object) {
 
 type Post = { url: string; authorization: string | null; type: string; text: string };
 const posts: Post[] = [];
+let connectorError: { status: number; body: object } | null = null;
 /** Bot Framework keys and the Bot Connector. Every other address is an error. */
 function fakeNetwork(keys: Keys) {
   globalThis.fetch = async (input, init) => {
@@ -425,6 +430,7 @@ function fakeNetwork(keys: Keys) {
     if (!url.startsWith(SERVICE_URL)) throw new Error("unexpected request");
     const body = JSON.parse(String(init?.body)) as { type: string; text: string };
     posts.push({ url, authorization: new Headers(init?.headers).get("authorization"), ...body });
+    if (connectorError) return Response.json(connectorError.body, { status: connectorError.status });
     return Response.json({ id: "stream-1" });
   };
 }
@@ -438,15 +444,18 @@ async function checkEndpoint(keys: Keys) {
 
   const agentUsers: (string | undefined)[] = [];
   let agentSignal: AbortSignal | undefined;
-  let agentStream: () => AsyncIterable<Part> = () => streamOf(text("Answer"), finish("stop"));
+  const fullAnswer = (): AsyncIterable<Part> => streamOf(text("Answer"), finish("stop"));
+  let agentStream = fullAnswer;
   let buildError: unknown = null;
+  let agentMessages: unknown;
   fakeModule("../../src/lib/agent/agent", {
     buildAgent: (_surface: string, userKey?: string) => {
       agentUsers.push(userKey);
       if (buildError) throw buildError;
       return {
-        stream: async (options: { abortSignal?: AbortSignal }) => {
+        stream: async (options: { abortSignal?: AbortSignal; messages: unknown }) => {
           agentSignal = options.abortSignal;
+          agentMessages = options.messages;
           return { fullStream: agentStream() };
         },
       };
@@ -454,16 +463,32 @@ async function checkEndpoint(keys: Keys) {
   });
 
   const stored: { role: string; text: string }[] = [];
+  const earlier = [
+    { role: "user", text: "Which surveys are open?", surface: "teams", at: 1 },
+    { role: "assistant", text: "Two surveys.", surface: "teams", at: 2 },
+  ];
+  const loadedFrom: string[] = [];
+  const storedIn: string[] = [];
   let webId: string | null = "web-id";
   let pairingFails = false;
+  const pairedWith = new Map<string, string>();
+  const { toModelMessages } = load("../../src/lib/agent/memory") as typeof import("../../src/lib/agent/memory");
   fakeModule("../../src/lib/agent/memory", {
-    loadThread: async () => [],
-    appendThread: async (_key: string, messages: typeof stored) => void stored.push(...messages),
-    toModelMessages: () => [],
-    resolveTeamsThreadKey: async () => "teams-thread",
+    loadThread: async (key: string) => {
+      loadedFrom.push(key);
+      return earlier;
+    },
+    appendThread: async (key: string, messages: typeof stored) => {
+      storedIn.push(key);
+      stored.push(...messages);
+    },
+    toModelMessages,
+    resolveTeamsThreadKey: async (userId: string) =>
+      pairedWith.has(userId) ? `web-${pairedWith.get(userId)}` : "teams-thread",
     resolvePairCode: async () => webId,
-    savePairing: async () => {
+    savePairing: async (userId: string, id: string) => {
       if (pairingFails) throw new Error("not stored");
+      pairedWith.set(userId, id);
     },
   });
 
@@ -488,7 +513,7 @@ async function checkEndpoint(keys: Keys) {
     );
   /** Sends one signed activity and runs the background work as the server would. */
   async function send(activity: object) {
-    posts.length = tasks.length = stored.length = 0;
+    posts.length = tasks.length = stored.length = loadedFrom.length = storedIn.length = 0;
     const response = await post(JSON.stringify(activity), await bearer(keys));
     const sentBefore = posts.length;
     const scheduled = tasks.length;
@@ -527,6 +552,21 @@ async function checkEndpoint(keys: Keys) {
     }
     assert.equal(tasks.length, 0, "background work");
   });
+  await check("a body of more than 256 KB is refused before the token is checked", async () => {
+    const padded = (size: number) => JSON.stringify(message(QUESTION)).padEnd(size);
+    assert.equal((await post(padded(256 * 1024))).status, 401, "exactly the limit");
+    const response = await post(padded(256 * 1024 + 1));
+    assert.equal(response.status, 413);
+    assert.match((await response.json()).error, ONE_SENTENCE);
+  });
+  await check("a token cannot write its own lines into the log", async () => {
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const crit = ['x\n{"event":"answer","user":"forged"}\n'];
+    const token = `${encode({ alg: "RS256", kid: "teams", crit })}.${encode({})}.${encode({})}`;
+    const first = logs.length;
+    assert.equal((await post(JSON.stringify(message(QUESTION)), `Bearer ${token}`)).status, 401);
+    assert.deepEqual(logs.slice(first), ["teams request refused: ERR_JOSE_NOT_SUPPORTED"]);
+  });
   await check("a question is acknowledged first and answered once", async () => {
     const result = await send(message(QUESTION));
     assert.deepEqual(result, { status: 200, body: "", sentBefore: 0, scheduled: 1, finals: ["Answer"] });
@@ -534,6 +574,30 @@ async function checkEndpoint(keys: Keys) {
     assert.deepEqual(stored.map((m) => [m.role, m.text]), [["user", QUESTION], ["assistant", "Answer"]]);
     assert.deepEqual(agentUsers.splice(0), [userTag(USER)]);
     assert.equal(agentSignal && limits.get(agentSignal), 110_000);
+  });
+  await check("the stored messages come before the new question", async () => {
+    await send(message(QUESTION));
+    assert.deepEqual(agentMessages, [
+      { role: "user", content: "Which surveys are open?" },
+      { role: "assistant", content: "Two surveys." },
+      { role: "user", content: QUESTION },
+    ]);
+  });
+  await check("loading and storing use the resolved thread", async () => {
+    await send(message(QUESTION));
+    assert.deepEqual({ loadedFrom, storedIn }, { loadedFrom: ["teams-thread"], storedIn: ["teams-thread"] });
+  });
+  await check("a refusal by Teams is logged with its status and code only", async () => {
+    const details = `User ${USER} is not in ${TENANT}`;
+    connectorError = { status: 403, body: { error: { code: "BotNotInConversationRoster\n{}", message: details } } };
+    const first = logs.length;
+    await send(message(QUESTION));
+    connectorError = null;
+    assert.ok(logs.length > first, "nothing was logged");
+    for (const line of logs.slice(first)) {
+      assert.ok(!line.includes(USER) && !line.includes(TENANT), "a log line has an ID of the reply");
+      assert.match(line, /sendActivity failed \(403 BotNotInConversationRoster\)/);
+    }
   });
   await check("a run that fails before the stream starts gives the same error reply", async () => {
     buildError = COST_ERROR;
@@ -545,6 +609,7 @@ async function checkEndpoint(keys: Keys) {
   await check("a run that is stopped halfway gives one final message", async () => {
     agentStream = () => streamOf(text("Half"), part({ type: "abort" }));
     const { finals } = await send(message(QUESTION));
+    agentStream = fullAnswer;
     assert.deepEqual(finals, [`Half\n\n${TIMEOUT_TEXT}`]);
     assert.deepEqual(stored, []);
   });
@@ -552,6 +617,8 @@ async function checkEndpoint(keys: Keys) {
     const linked = await send(message("pair ABC234"));
     assert.equal(linked.finals.length, 1);
     assert.match(linked.finals[0], /Linked/);
+    assert.match(linked.finals[0], /the browser with this code can now see this chat/);
+    assert.match(linked.finals[0], /choose \*\*Pair with Teams\*\* in your own browser and send me that code/);
     pairingFails = true;
     const failedPairing = await send(message("pair ABC234"));
     assert.equal(failedPairing.finals.length, 1);
@@ -560,6 +627,14 @@ async function checkEndpoint(keys: Keys) {
     const expired = await send(message("pair ABC234"));
     assert.equal(expired.finals.length, 1);
     assert.match(expired.finals[0], /isn't valid anymore/);
+  });
+  await check("after a second pairing the first browser gets nothing new", async () => {
+    pairingFails = false;
+    for (webId of ["first", "second"]) {
+      await send(message("pair ABC234"));
+      await send(message(QUESTION));
+      assert.deepEqual({ loadedFrom, storedIn }, { loadedFrom: [`web-${webId}`], storedIn: [`web-${webId}`] });
+    }
   });
   await check("the bot greets once when it is added", async () => {
     const added = { type: "conversationUpdate", membersAdded: [{ id: "28:test-bot" }] };
