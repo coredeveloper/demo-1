@@ -4,7 +4,7 @@
  * The chat window loads this file too: type imports and errors.ts only.
  */
 import type { UIMessage, UIMessageChunk } from "ai";
-import { AgentTimeoutError, finishMessage, userMessageFor } from "./errors";
+import { AgentTimeoutError, finishMessage, NO_TEXT_MESSAGE, userMessageFor } from "./errors";
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
@@ -54,9 +54,12 @@ export function cleanMessages(raw: unknown): UIMessage[] {
     .slice(-MAX_MESSAGES);
 }
 
-/** What the chat window sends. */
+/**
+ * What the chat window sends: only what cleanMessages would keep on the server.
+ * Tool results would make a long chat larger than the size limit of the route.
+ */
 export function chatRequest({ body, messages }: { body?: object; messages: UIMessage[] }): { body: object } {
-  return { body: { ...body, messages } };
+  return { body: { ...body, messages: cleanMessages(messages) } };
 }
 
 /* ── answer to the browser ─────────────────────────────────────────── */
@@ -89,17 +92,20 @@ function errorIn(part: UIMessageChunk): string | null {
 }
 
 /**
- * Gives every answer that did not finish normally exactly one `error` part with
- * a clear sentence. The browser stops reading there and keeps the text it has.
+ * Gives every answer that did not finish normally or has no text exactly one
+ * `error` part with a clear sentence. The browser stops reading there and keeps
+ * the text it has.
  */
 export function withClearErrors(
   source: ReadableStream<UIMessageChunk>,
 ): ReadableStream<UIMessageChunk> {
   let errorSent = false;
+  let hasText = false;
   return breakAsErrorPart(source).pipeThrough(
     new TransformStream<UIMessageChunk, UIMessageChunk>({
       transform(part, controller) {
-        const errorText = errorIn(part);
+        if (part.type === "text-delta" && part.delta.trim()) hasText = true;
+        const errorText = errorIn(part) ?? (part.type === "finish" && !hasText ? NO_TEXT_MESSAGE : null);
         if (errorText && !errorSent) {
           controller.enqueue({ type: "error", errorText });
           errorSent = true;

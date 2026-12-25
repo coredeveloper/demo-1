@@ -34,8 +34,10 @@ export async function sendActivity(
     body: JSON.stringify(activity),
   });
   if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`sendActivity failed (${res.status}): ${detail.slice(0, 300)}`);
+    // This text goes into the logs, and the message of the reply can name people and IDs.
+    const reply = (await res.json().catch(() => null)) as { error?: { code?: unknown } } | null;
+    const code = String(reply?.error?.code ?? "").replace(/\W/g, "");
+    throw new Error(`sendActivity failed (${[res.status, code].filter(Boolean).join(" ")})`);
   }
   const json = (await res.json().catch(() => ({}))) as { id?: string };
   return json.id;
@@ -100,8 +102,7 @@ export class TeamsStreamer {
    * fails (429 race, expired stream past the time cap), the full text is
    * re-sent as a plain message so the answer is never lost.
    */
-  async finish(finalText: string): Promise<void> {
-    const text = finalText || "_(no response)_";
+  async finish(text: string): Promise<void> {
     if (this.personal && this.streamId) {
       const wait = STREAM_THROTTLE_MS - (Date.now() - this.lastSentAt);
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));

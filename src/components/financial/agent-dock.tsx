@@ -18,12 +18,13 @@ import { DefaultChatTransport } from "ai";
 import type { UIMessage } from "ai";
 import { Check, ExternalLink, Link2, Send, Sparkles, X } from "lucide-react";
 import { userMessageFor } from "@/lib/agent/errors";
-import { isWebId, shownError } from "@/lib/agent/web-input";
+import { chatRequest, isWebId, shownError } from "@/lib/agent/web-input";
 import { cn } from "@/lib/utils";
 import { ChartBlock, parseChartSpec } from "./chart-block";
 import { useFinPersona } from "./persona-provider";
 
 const WEB_ID_KEY = "ph-web-user";
+const CODE_TTL_MS = 10 * 60_000;
 
 // Empty while the Teams app has no install link, then the button is hidden.
 const TEAMS_INSTALL_URL = process.env.NEXT_PUBLIC_TEAMS_INSTALL_URL;
@@ -81,6 +82,7 @@ function Dock({ webId }: { webId: string }) {
       new DefaultChatTransport({
         api: "/api/agent",
         body: { threadKey: `web-${webId}` },
+        prepareSendMessagesRequest: chatRequest,
       }),
     [webId],
   );
@@ -272,7 +274,8 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
         const json = (await res.json()) as { paired: boolean; teamsName?: string };
         if (!stop && json.paired) {
           setPaired(json.teamsName ?? "Teams");
-          setCode(null);
+          // A linked browser asked for this code to link again, so it still needs it.
+          if (!paired) setCode(null);
         }
       } catch {
         /* transient */
@@ -285,6 +288,13 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
       if (timer) clearInterval(timer);
     };
   }, [dockOpen, code, paired, webId]);
+
+  // An old code disappears, and the button for a new one comes back.
+  useEffect(() => {
+    if (!code) return;
+    const timer = setTimeout(() => setCode(null), CODE_TTL_MS);
+    return () => clearTimeout(timer);
+  }, [code]);
 
   const requestCode = async () => {
     setRequesting(true);
@@ -301,11 +311,23 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
     }
   };
 
-  if (paired) {
+  const pairButton = (
+    <button
+      type="button"
+      onClick={requestCode}
+      disabled={requesting}
+      className="inline-flex items-center gap-1 rounded-md border border-ph-gray-200 px-2 py-1 font-medium text-ph-gray-700 hover:border-ph-primary hover:text-ph-primary disabled:opacity-50"
+    >
+      <Link2 className="h-3 w-3" /> {paired ? "Pair with Teams again" : "Pair with Teams"}
+    </button>
+  );
+
+  // The Teams chat can be linked to another browser by now, so a new code stays possible.
+  if (paired && !code) {
     return (
-      <div className="mb-2.5 flex items-center gap-1.5 text-[10.5px] text-[#2E7D5B]">
+      <div className="mb-2.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[#2E7D5B]">
         <Check className="h-3 w-3" /> Linked to <strong>{paired}</strong> in Teams — one
-        conversation across both.
+        conversation across both. {pairButton}
       </div>
     );
   }
@@ -321,14 +343,7 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
           <span className="text-ph-gray-400">(single-use · expires in 10 min)</span>
         </>
       ) : (
-        <button
-          type="button"
-          onClick={requestCode}
-          disabled={requesting}
-          className="inline-flex items-center gap-1 rounded-md border border-ph-gray-200 px-2 py-1 font-medium text-ph-gray-700 hover:border-ph-primary hover:text-ph-primary disabled:opacity-50"
-        >
-          <Link2 className="h-3 w-3" /> Pair with Teams
-        </button>
+        pairButton
       )}
     </div>
   );

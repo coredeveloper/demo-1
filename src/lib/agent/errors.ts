@@ -92,6 +92,10 @@ export function userMessageFor(error: unknown): string {
   return MESSAGES[errorKind(error)];
 }
 
+/** For an answer that finished normally but has no text. */
+export const NO_TEXT_MESSAGE =
+  "The assistant ended without an answer, so please try again or ask in another way.";
+
 /** One sentence when the model did not finish its answer normally, otherwise null. */
 export function finishMessage(reason: string | undefined): string | null {
   switch (reason) {

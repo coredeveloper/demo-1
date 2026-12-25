@@ -12,18 +12,18 @@
  */
 import { NextResponse } from "next/server";
 import { draftPoc, type PocDraftRequest } from "@/lib/poc-draft";
+import { readBody } from "@/lib/read-body";
 
 export const runtime = "nodejs";
 
-export async function POST(req: Request) {
-  let body: PocDraftRequest = {};
-  try {
-    body = (await req.json()) as PocDraftRequest;
-  } catch {
-    /* empty/invalid body -> handled below */
-  }
+const MAX_BODY_BYTES = 16 * 1024;
 
-  const result = draftPoc(body);
+export async function POST(req: Request) {
+  const { json, tooLarge } = await readBody(req, MAX_BODY_BYTES);
+  if (tooLarge) return tooLarge;
+
+  // An empty or invalid body gets the 400 of draftPoc.
+  const result = draftPoc((json ?? {}) as PocDraftRequest);
   if (!result.ok) {
     return NextResponse.json({ error: result.error }, { status: result.status });
   }
