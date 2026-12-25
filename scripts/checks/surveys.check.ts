@@ -80,6 +80,9 @@ const load = createRequire(resolve("scripts/checks/surveys.check.ts"));
 const data: typeof import("../../src/lib/mock-data") = load("../../src/lib/mock-data");
 const { buildAgent }: typeof import("../../src/lib/agent/agent") = load("../../src/lib/agent/agent");
 const startPage: typeof import("../../src/app/(survey)/page") = load("../../src/app/(survey)/page");
+const { RecentSurveys }: typeof import("../../src/components/dashboard/recent-surveys") = load(
+  "../../src/components/dashboard/recent-surveys",
+);
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 
@@ -208,6 +211,12 @@ async function checkSurveys() {
 
   await check("the start page is made for each request and not during the build", () => {
     assert.equal(startPage.dynamic, "force-dynamic");
+  });
+
+  await check("the list of recent surveys finds the current day by itself", () => {
+    setDay(3); // nothing has asked for the surveys of this day yet
+    const link = /href="\/surveys\/(survey-[^"]+)"/.exec(renderToStaticMarkup(RecentSurveys()))?.[1];
+    assert.equal(link, newestId());
   });
 
   await check("the start page shows the surveys of today", () => {

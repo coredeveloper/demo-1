@@ -39,6 +39,8 @@ let requests: string[] = [];
 let etagCount = 0;
 let losePutAnswer = false;
 let refusePuts = 0;
+/** Requests of this kind get no access, for example "PUT rmap". */
+let refusedKind = "";
 
 /** Holds requests of one kind back until `size` of them have arrived, so that they overlap for sure. */
 let meeting: { method: string; size: number; go: (() => void)[] } | undefined;
@@ -77,7 +79,7 @@ const server = http.createServer(async (req, res) => {
 
   if (mode === "silent") return void requests.push(`${kind} silent`);
   if (mode === "down") return refuse(503, "ServerBusy");
-  if (mode === "forbidden") return refuse(403, "AuthorizationPermissionMismatch");
+  if (mode === "forbidden" || kind === refusedKind) return refuse(403, "AuthorizationPermissionMismatch");
   if (mode === "no-container") return refuse(404, "ContainerNotFound");
   if (req.headers.authorization !== `Bearer ${TOKEN}`) return refuse(401, "NoAuthenticationInformation");
   await meet(req.method);
@@ -147,6 +149,7 @@ async function check(name: string, settings: Record<string, string>, run: () => 
   meeting = undefined;
   losePutAnswer = false;
   refusePuts = 0;
+  refusedKind = "";
   try {
     await run();
     console.log(`  ✓ ${name}`);
@@ -284,7 +287,24 @@ async function memoryChecks(where: string, settings: Record<string, string>) {
     await savePairing(user, webId, "Second name");
     assert.equal(await resolveTeamsThreadKey(user), `web-${webId}`);
     assert.equal((await getPairInfoForWeb(webId))?.teamsName, "Second name");
-    if (settings === AZURE) assert.equal(files.size, 3, "files in storage");
+    if (settings === AZURE) assert.equal(files.size, 2, "files in storage");
+  });
+
+  await check(`${where}: a browser without a link loses its label, but keeps that of another user`, settings, async () => {
+    const [userA, userB, first, second] = Array.from({ length: 4 }, () => randomUUID());
+    const label = async (webId: string) => (await getPairInfoForWeb(webId))?.teamsName;
+    await savePairing(userA, first, "User A");
+    mock.timers.setTime(day + 1_000);
+    await savePairing(userB, first, "User B");
+    mock.timers.setTime(day + 2_000);
+    await savePairing(userA, second, "User A");
+    assert.deepEqual([await label(first), await label(second)], ["User B", "User A"], "user A has left");
+    mock.timers.setTime(day + 3_000);
+    await savePairing(userB, second, "User B");
+    assert.deepEqual([await label(first), await label(second)], [undefined, "User B"], "both have left");
+    await savePairing(userB, second, "User B");
+    assert.equal(await label(second), "User B", "the same browser again");
+    mock.timers.setTime(day);
   });
 }
 
@@ -365,6 +385,24 @@ async function failureChecks() {
       assert.equal(await resolveTeamsThreadKey("teams-user"), "teams-teams-user");
     });
     assert.equal(count("PUT map 201"), 0);
+  });
+
+  await check("a pairing that is reported as failed leaves the old link", AZURE, async () => {
+    await savePairing("teams-user", "old-web-id");
+    for (const kind of ["PUT rmap", "PUT map"]) {
+      refusedKind = kind;
+      await errorLines(() => assert.rejects(savePairing("teams-user", "new-web-id")));
+      assert.equal(count(`${kind} 403`), 1, `${kind} must have been refused`);
+      assert.equal(await resolveTeamsThreadKey("teams-user"), "web-old-web-id", `after a refused ${kind}`);
+    }
+  });
+
+  await check("a label that cannot be removed does not fail the pairing", AZURE, async () => {
+    await savePairing("teams-user", "old-web-id");
+    refusedKind = "DELETE rmap";
+    await errorLines(() => savePairing("teams-user", "new-web-id"));
+    assert.equal(count("DELETE rmap 403"), 1, "the removal must have been refused");
+    assert.equal(await resolveTeamsThreadKey("teams-user"), "web-new-web-id");
   });
 
   await check("a silent storage or sign-in is given up after about 3 seconds", AZURE, async () => {

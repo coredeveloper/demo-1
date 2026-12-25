@@ -726,6 +726,11 @@ async function checkWindow() {
     assert.ok(dock.includes("prepareSendMessagesRequest: chatRequest"), "short request");
     assert.ok(dock.includes("Pair with Teams again"), "button of a linked browser");
   });
+
+  await check("the window removes the label when the server says that there is no link", () => {
+    const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
+    assert.ok(dock.includes("if (json.paired === false) setPaired(null);"));
+  });
 }
 
 /** Sends a body in pieces of 1 KB and without content-length. `taken` tells how much was read. */
@@ -796,10 +801,17 @@ async function checkSizes() {
   });
 
   await check("/api/poc-draft refuses a bad body with 400", async () => {
-    for (const body of ["", "{", "null", "5", "{}"]) {
+    const wrongTypes = ['{"ftag":5}', '{"category":["Other"]}', '{"surveyId":7}'];
+    for (const body of ["", "{", "null", "5", "{}", ...wrongTypes]) {
       const status = await pocRoute.POST(upload("/api/poc-draft", body)).then((r) => r.status, String);
       assert.equal(status, 400, `for ${body}`);
     }
+  });
+
+  await check("/api/poc-draft does not repeat a facility that is not a text", async () => {
+    const res = await pocRoute.POST(upload("/api/poc-draft", '{"ftag":"F0880","facility":{"a":1}}'));
+    const { ftag, facility } = await res.json();
+    assert.deepEqual([res.status, ftag, facility], [200, "F0880", null]);
   });
 }
 
