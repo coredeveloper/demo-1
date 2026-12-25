@@ -2,6 +2,10 @@
   "name": "prototype",
   "version": "0.1.0",
   "private": true,
+  "packageManager": "pnpm@11.0.8",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -10,7 +14,10 @@
     "gen:pdfs": "tsx scripts/gen-2567-pdfs.ts"
   },
   "dependencies": {
+    "@ai-sdk/azure": "4.0.37",
     "@ai-sdk/react": "^4.0.61",
+    "@azure/identity": "4.14.1",
+    "@azure/storage-blob": "12.34.0",
     "@radix-ui/react-collapsible": "^1.1.2",
     "@radix-ui/react-dialog": "^1.1.4",
     "@radix-ui/react-scroll-area": "^1.2.2",
@@ -33,7 +40,7 @@
     "react-dom": "19.2.4",
     "recharts": "^2.15.0",
     "tailwind-merge": "^2.5.5",
-    "zod": "^3.24.0"
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",

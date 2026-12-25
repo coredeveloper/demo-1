@@ -1,4 +1,8 @@
+# next build copies real files into .next/standalone only with a flat node_modules.
+nodeLinker: hoisted
+
+# Their prebuilt binaries work without the install scripts.
 allowBuilds:
-  esbuild: set this to true or false
-  sharp: set this to true or false
-  unrs-resolver: set this to true or false
+  esbuild: false
+  sharp: false
+  unrs-resolver: false
