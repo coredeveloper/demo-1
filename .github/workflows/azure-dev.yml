@@ -75,7 +75,6 @@ jobs:
           NEXT_TELEMETRY_DISABLED: 1
           NEXT_PUBLIC_TEAMS_INSTALL_URL: ${{ secrets.TEAMS_INSTALL_URL }}
       - name: Package
-        if: github.ref == 'refs/heads/azure/dev'
         run: |
           app=.next/standalone
           cp -r public "$app/"
@@ -84,7 +83,6 @@ jobs:
           # -y keeps symbolic links as links, so that the next step can find them.
           (cd "$app" && zip -qry "$GITHUB_WORKSPACE/app.zip" .)
       - name: Check the package
-        if: github.ref == 'refs/heads/azure/dev'
         run: |
           fail() { echo "::error::$1"; exit 1; }
           names=$(zipinfo -1 app.zip)
@@ -93,6 +91,9 @@ jobs:
           if zipinfo app.zip | grep '^l'; then fail "a symbolic link is inside"; fi
           if grep -E '(^|/)\.env[^/]*$' <<< "$names"; then fail "a .env file is inside"; fi
           echo "$(wc -l <<< "$names") entries, $(du -h app.zip | cut -f1): server.js at the top, no links, no .env file"
+      - name: Test the package
+        timeout-minutes: 2
+        run: node scripts/package-test.mjs --zip app.zip --commit "$GITHUB_SHA"
       - if: github.ref == 'refs/heads/azure/dev'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

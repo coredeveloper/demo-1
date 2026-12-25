@@ -1,7 +1,7 @@
 /*
  * Checks for the shared server helpers: client address, request limit, log
  * tags and the texts for failed or incomplete answers. Also checks that the web
- * server packages have their security fixes. Run with:
+ * server and network packages have their security fixes. Run with:
  *   pnpm exec tsx scripts/checks/base.check.ts
  * Exits 1 when a check fails.
  */
@@ -195,8 +195,8 @@ check("finishMessage is null only for stop", () => {
 
 /* ── packages ──────────────────────────────────────────────────────── */
 
-// The first versions with a fix for every advisory that was public on 2026-12-25.
-for (const [name, fixed] of [["next", "16.5.2"], ["sharp", "0.35.5"]]) {
+// These versions have a fix for every advisory that was public on 2026-12-25.
+for (const [name, fixed] of [["next", "16.5.2"], ["sharp", "0.35.5"], ["undici", "7.30.5"]]) {
   check(`${name} is not older than ${fixed}`, () => {
     const { version } = JSON.parse(readFileSync(`node_modules/${name}/package.json`, "utf8")) as { version: string };
     assert.ok(version.localeCompare(fixed, "en", { numeric: true }) >= 0, `installed is ${version}`);
