@@ -133,14 +133,14 @@ const AZURE = {
 };
 const LOCAL = { NODE_ENV: "test" };
 
-function use(settings: Record<string, string>) {
+function applySettings(settings: Record<string, string>) {
   for (const name of [...Object.keys(AZURE), "MODEL_CALLS_PER_DAY"]) delete process.env[name];
   Object.assign(process.env, settings);
 }
 
 let failures = 0;
 async function check(name: string, settings: Record<string, string>, run: () => Promise<void>) {
-  use(settings);
+  applySettings(settings);
   mode = "normal";
   files.clear();
   requests = [];
@@ -292,7 +292,7 @@ async function failureChecks() {
   await check("paths in storage do not show the thread key and depend on the salt", AZURE, async () => {
     const key = newThread();
     await appendThread(key, [msg("hello")]);
-    use({ ...AZURE, MEMORY_PATH_SALT: "other-salt" });
+    applySettings({ ...AZURE, MEMORY_PATH_SALT: "other-salt" });
     assert.deepEqual(await texts(key), []);
     await appendThread(key, [msg("hello")]);
     assert.equal(files.size, 2);
@@ -403,7 +403,7 @@ async function failureChecks() {
 
   await check("production without a setting: no memory, no crash, one error line", AZURE, async () => {
     for (const name of ["MEMORY_PATH_SALT", "AZURE_STORAGE_ACCOUNT_URL"]) {
-      use(AZURE);
+      applySettings(AZURE);
       delete process.env[name];
       const key = newThread();
       const lines = await errorLines(async () => {
