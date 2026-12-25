@@ -1,0 +1,29 @@
+/*
+ * System fonts in the size of the web fonts, for the time before a font has
+ * loaded and for characters that it does not have, such as arrows. The values are
+ * the ones that next/font/google used.
+ */
+@font-face {
+  font-family: "Public Sans Fallback";
+  src: local("Arial");
+  ascent-override: 90.59%;
+  descent-override: 21.46%;
+  line-gap-override: 0%;
+  size-adjust: 104.87%;
+}
+@font-face {
+  font-family: "Fraunces Fallback";
+  src: local("Times New Roman");
+  ascent-override: 84.71%;
+  descent-override: 22.09%;
+  line-gap-override: 0%;
+  size-adjust: 115.45%;
+}
+@font-face {
+  font-family: "JetBrains Mono Fallback";
+  src: local("Arial");
+  ascent-override: 75.79%;
+  descent-override: 22.29%;
+  line-gap-override: 0%;
+  size-adjust: 134.59%;
+}

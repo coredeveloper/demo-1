@@ -4,7 +4,7 @@ import { DashboardKpis, type IjItem, type IjRecurring } from "@/components/dashb
 import { RecentSurveys } from "@/components/dashboard/recent-surveys";
 import { TrendSnapshot } from "@/components/dashboard/trend-snapshot";
 import {
-  SURVEYS,
+  currentSurveys,
   dashboardKpis,
   ftagCountsByFacility,
   getFacility,
@@ -13,9 +13,13 @@ import {
 } from "@/lib/mock-data";
 import { pocStepsForFtag } from "@/lib/mock-poc";
 
+// Survey dates count back from today, so a page from the build would be out of date.
+export const dynamic = "force-dynamic";
+
 /** Open IJ citations with their "do today, by when" payload (server-computed). */
 function ijActionItems(): { items: IjItem[]; recurring: IjRecurring[] } {
-  const items: IjItem[] = SURVEYS.filter((s) => s.pocStatus !== "POC submitted")
+  const items: IjItem[] = currentSurveys()
+    .filter((s) => s.pocStatus !== "POC submitted")
     .flatMap((s) =>
       s.deficiencies
         .filter((d) => d.severity === "Immediate jeopardy")
