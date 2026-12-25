@@ -241,9 +241,9 @@ function assertOneSentence(answer: { broken: boolean; errors: string[] }, contai
   assert.match(answer.errors[0], contains);
 }
 
-/** What the model got, without the instructions and without empty fields. */
-const modelInput = () =>
-  JSON.parse(JSON.stringify(model.doStreamCalls[0].prompt)).slice(1) as {
+/** What the model got in the first or another request, without the instructions and without empty fields. */
+const modelInput = (call = 0) =>
+  JSON.parse(JSON.stringify(model.doStreamCalls.at(call)!.prompt)).slice(1) as {
     role: string;
     content: { type: string; text: string }[];
   }[];
@@ -593,12 +593,9 @@ async function checkAnswers() {
 }
 
 async function checkWindow() {
-  /** The state of the real browser client after one question. */
-  const askInBrowser = async (
-    respond: (req: Request) => Promise<Response>,
-    earlier: UIMessage[] = [],
-  ) => {
-    const chat = new Chat<UIMessage>({
+  /** The real browser client. */
+  const openWindow = (respond: (req: Request) => Promise<Response>, earlier: UIMessage[] = []) =>
+    new Chat<UIMessage>({
       messages: earlier,
       transport: new DefaultChatTransport({
         api: "https://demo.example/api/agent",
@@ -611,6 +608,13 @@ async function checkWindow() {
         },
       }),
     });
+
+  /** The state of the browser client after one question. */
+  const askInBrowser = async (
+    respond: (req: Request) => Promise<Response>,
+    earlier: UIMessage[] = [],
+  ) => {
+    const chat = openWindow(respond, earlier);
     await chat.sendMessage({ text: "Question?" });
     const last = chat.messages.at(-1);
     return {
@@ -685,6 +689,54 @@ async function checkWindow() {
       stored = [];
     }
   });
+
+  const refused: Script = async function* () {
+    throw new APICallError({
+      message: "secret-detail",
+      url: "https://gateway.example/responses",
+      requestBodyValues: {},
+      statusCode: 400,
+      responseBody: '{"error":{"code":"content_filter","message":"secret-detail"}}',
+    });
+  };
+  const failed: Script = async function* () {
+    throw new TypeError("secret-detail");
+  };
+  const halfAnswer = (...end: ModelPart[]): Script =>
+    async function* () {
+      yield* says("Half an ");
+      yield* end;
+    };
+  const stopped = halfAnswer(finish("content-filter"));
+  const cutOff = halfAnswer(finish("length"));
+  const filterEvent = halfAnswer(
+    { type: "error", error: { code: "content_filter", message: "secret-detail" } },
+    finish("error"),
+  );
+
+  // Each question ends like its script. `kept` is what the next request still contains.
+  const chats: [name: string, answers: Script[], kept: string[]][] = [
+    ["a question that the content filter refused is not sent again", [refused], []],
+    ["a question whose answer the content filter stopped is not sent again", [stopped], []],
+    ["the same after an error event of the content filter", [filterEvent], []],
+    ["an unanswered question before a refused one was in the same request, so it goes too", [failed, refused], []],
+    ["an answered question before a refused one stays", [goodAnswer, refused], ["Question 1?", "Full answer."]],
+    ["a question that failed for another reason is sent again", [failed], ["Question 1?"]],
+    ["a question with a cut answer is sent again", [cutOff], ["Question 1?", "Half an"]],
+  ];
+  for (const [name, answers, kept] of chats) {
+    await check(name, async () => {
+      prepare(...answers);
+      const chat = openWindow(agentRoute.POST);
+      for (let i = 1; i <= answers.length; i++) await chat.sendMessage({ text: `Question ${i}?` });
+      assert.equal(chat.status, "error");
+      await chat.sendMessage({ text: "Next question?" });
+      assert.deepEqual([chat.status, chat.error], ["ready", undefined]);
+      assert.deepEqual(modelInput(-1).map((m) => m.content[0].text), [...kept, "Next question?"]);
+      const shown = chat.messages.filter((m) => m.role === "user");
+      assert.equal(shown.length, answers.length + 1, "questions in the window");
+    });
+  }
 
   await check("a refused request shows the text of the field error", async () => {
     const shown = await askInBrowser(async () => Response.json({ error: "Please wait." }, { status: 429 }));

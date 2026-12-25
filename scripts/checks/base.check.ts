@@ -1,10 +1,12 @@
 /*
  * Checks for the shared server helpers: client address, request limit, log
- * tags and the texts for failed or incomplete answers. Run with:
+ * tags and the texts for failed or incomplete answers. Also checks that the web
+ * server packages have their security fixes. Run with:
  *   pnpm exec tsx scripts/checks/base.check.ts
  * Exits 1 when a check fails.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { APICallError, RetryError } from "ai";
 import { DailyLimitError } from "../../src/lib/agent/budget";
 import {
@@ -190,6 +192,16 @@ check("finishMessage is null only for stop", () => {
     assert.match(finishMessage(reason) ?? "null", ONE_SENTENCE, `for ${reason}`);
   }
 });
+
+/* ── packages ──────────────────────────────────────────────────────── */
+
+// The first versions with a fix for every advisory that was public on 2026-12-25.
+for (const [name, fixed] of [["next", "16.5.2"], ["sharp", "0.35.5"]]) {
+  check(`${name} is not older than ${fixed}`, () => {
+    const { version } = JSON.parse(readFileSync(`node_modules/${name}/package.json`, "utf8")) as { version: string };
+    assert.ok(version.localeCompare(fixed, "en", { numeric: true }) >= 0, `installed is ${version}`);
+  });
+}
 
 console.log(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);

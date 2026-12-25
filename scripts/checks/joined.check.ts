@@ -1,7 +1,8 @@
 /*
  * Checks the joined web chat: the real route /api/agent with the real agent,
- * daily limit and chat memory. Only the network and the sign-in are replaced:
- * a local server answers like Blob Storage, and a fake fetch like the model.
+ * daily limit, chat memory and browser client. Only the network and the sign-in
+ * are replaced: a local server answers like Blob Storage, and a fake fetch like
+ * the model.
  * Run with:
  *   pnpm exec tsx scripts/checks/joined.check.ts
  * Exits 1 when a check fails.
@@ -12,10 +13,14 @@ import http from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
+import { Chat } from "@ai-sdk/react";
 import { ManagedIdentityCredential } from "@azure/identity";
+import { DefaultChatTransport, type UIMessage } from "ai";
 import { POST } from "../../src/app/api/agent/route";
 import { DailyLimitError } from "../../src/lib/agent/budget";
 import { userMessageFor } from "../../src/lib/agent/errors";
+import { appendThread, type StoredMsg } from "../../src/lib/agent/memory";
+import { chatRequest } from "../../src/lib/agent/web-input";
 
 const report = console.log.bind(console);
 console.log = console.error = () => {}; // the log lines of the app
@@ -126,8 +131,21 @@ function modelAnswer(answer: string): Response {
   );
 }
 
+/** What Azure sends when the content filter refuses a request. */
+const filterRefusal = () =>
+  Response.json(
+    { error: { message: "The response was filtered.", type: null, param: "prompt", code: "content_filter", status: 400 } },
+    { status: 400 },
+  );
+
+let refuseNext = false;
+
 globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
   modelRequests.push(JSON.parse(String(init?.body)));
+  if (refuseNext) {
+    refuseNext = false;
+    return filterRefusal();
+  }
   return modelAnswer(`Answer number ${modelRequests.length}.`);
 }) as typeof fetch;
 
@@ -169,6 +187,20 @@ async function ask(threadKey: string, messages: Message[]) {
 
 const QUESTION: Message = ["user", "What is the first question?"];
 const FOLLOW_UP: Message = ["user", "And what is the second one?"];
+const FAILED: Message = ["user", "Did this question fail?"];
+const PARTIAL: Message = ["assistant", "Half an"];
+
+const storeFromTeams = (thread: string, messages: Message[]) =>
+  appendThread(
+    thread,
+    messages.map(([role, content]) => ({
+      role: role as StoredMsg["role"],
+      text: content,
+      surface: "teams",
+      at: Date.now(),
+    })),
+  );
+const inTeams = (n: number): Message[] => [["user", `Teams question ${n}?`], ["assistant", `Teams answer ${n}.`]];
 
 async function main() {
   await new Promise<void>((resolve) => storage.listen(0, "127.0.0.1", resolve));
@@ -199,6 +231,80 @@ async function main() {
       assert.deepEqual(conversation(modelRequests.at(-1)!), [QUESTION, answer, FOLLOW_UP]);
     });
   }
+
+  process.env.MODEL_CALLS_PER_DAY = "100";
+
+  // First one question in the window (`web` is this question with its answer), then
+  // others in Teams, then the next one in the window. `sends` is what the window
+  // sends before this next question, `gets` is what the model gets before it.
+  type Order = (web: Message[], teams: Message[]) => Message[];
+  const orders: [name: string, teams: Message[], sends: Order, gets: Order][] = [
+    [
+      "newer messages from Teams come behind the older ones of the open window",
+      inTeams(1),
+      (web) => web,
+      (web, teams) => [...web, ...teams],
+    ],
+    [
+      "a failed question and a partial answer stay behind the window message before them",
+      inTeams(1),
+      (web) => [...web, FAILED, PARTIAL],
+      (web, teams) => [...web, FAILED, PARTIAL, ...teams],
+    ],
+    [
+      "a failed question stays before the window message behind it",
+      inTeams(1),
+      (web) => [FAILED, ...web],
+      (web, teams) => [FAILED, ...web, ...teams],
+    ],
+    [
+      "the same question in Teams keeps its own place",
+      [QUESTION, ["assistant", "Teams answer."]],
+      (web) => web,
+      (web, teams) => [...web, ...teams],
+    ],
+    [
+      "a question that dropped out of a full thread stays before the messages from Teams",
+      Array.from({ length: 10 }, (_, i) => inTeams(i)).flat(),
+      (web) => web,
+      (web, teams) => [...web, ...teams],
+    ],
+  ];
+  for (const [name, teams, sends, gets] of orders) {
+    await check(name, async () => {
+      const thread = `web-${randomUUID()}`;
+      const first = await ask(thread, [QUESTION]);
+      const web: Message[] = [QUESTION, ["assistant", first.text]];
+      await storeFromTeams(thread, teams);
+      assert.deepEqual((await ask(thread, [...sends(web, teams), FOLLOW_UP])).errors, []);
+      assert.deepEqual(conversation(modelRequests.at(-1)!), [...gets(web, teams), FOLLOW_UP]);
+    });
+  }
+
+  await check("a failed first question of the window stays behind older messages from Teams", async () => {
+    const thread = `web-${randomUUID()}`;
+    await storeFromTeams(thread, inTeams(1));
+    assert.deepEqual((await ask(thread, [FAILED, FOLLOW_UP])).errors, []);
+    assert.deepEqual(conversation(modelRequests.at(-1)!), [...inTeams(1), FAILED, FOLLOW_UP]);
+  });
+
+  await check("the browser does not send a question again that the content filter refused", async () => {
+    const chat = new Chat<UIMessage>({
+      transport: new DefaultChatTransport({
+        api: "https://demo.example/api/agent",
+        body: { threadKey: `web-${randomUUID()}` },
+        prepareSendMessagesRequest: chatRequest,
+        fetch: (url, init) => POST(new Request(url, init)),
+      }),
+    });
+    refuseNext = true;
+    await chat.sendMessage({ text: QUESTION[1] });
+    assert.equal(chat.error?.message, userMessageFor({ code: "content_filter" }));
+    assert.deepEqual(conversation(modelRequests.at(-1)!), [QUESTION]);
+    await chat.sendMessage({ text: FOLLOW_UP[1] });
+    assert.equal(chat.error, undefined);
+    assert.deepEqual(conversation(modelRequests.at(-1)!), [FOLLOW_UP]);
+  });
 
   report(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) failed.`);
 }
