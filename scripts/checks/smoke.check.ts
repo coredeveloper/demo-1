@@ -20,7 +20,7 @@ import Ajv from "ajv";
 import { AgentTimeoutError, userMessageFor } from "../../src/lib/agent/errors";
 import { DailyLimitError } from "../../src/lib/agent/budget";
 import financial from "../../src/lib/financial-data.json";
-import { FACILITIES, SURVEYS, SURVEYS_BY_DATE_DESC, categoryFor } from "../../src/lib/mock-data";
+import { FACILITIES, SURVEYS_BY_DATE_DESC, categoryFor } from "../../src/lib/mock-data";
 import questionFile from "../smoke/questions.json";
 import * as smokeModule from "../smoke/smoke.mjs";
 
@@ -75,11 +75,17 @@ const newestFleming = SURVEYS_BY_DATE_DESC.find((s) => s.facilityId === "fleming
 const infection = newestFleming.deficiencies.find(
   (d) => categoryFor(d.ftag) === "Infection Prevention & Control",
 )!;
+const pressureUlcer = SURVEYS_BY_DATE_DESC.flatMap((s) => s.deficiencies).find(
+  (d) => categoryFor(d.ftag) === "Skin & Wound Care",
+)!;
 const surveyFacts = {
   flemingBeds: FACILITIES.find((f) => f.id === "fleming-island")!.censusBeds,
   infectionTag: infection.ftag,
   infectionGrade: infection.scopeSeverity,
   infectionSeverity: infection.severity,
+  jeopardyNarrative: infection.narrative,
+  pressureUlcerTag: pressureUlcer.ftag,
+  pressureUlcerNarrative: pressureUlcer.narrative,
 };
 const valueAt = (from: string): unknown =>
   from
@@ -108,7 +114,9 @@ function factChecks() {
       if (!fact.from) continue;
       const expected = fact.value ?? fact.text;
       const actual = valueAt(fact.from);
-      if (typeof expected === "string" && typeof actual === "string") {
+      if (fact.from.endsWith("Narrative")) {
+        assert.ok(String(actual).includes(String(expected)), `${q.id}: ${fact.from}`);
+      } else if (typeof expected === "string" && typeof actual === "string") {
         assert.equal(expected.toLowerCase(), actual.toLowerCase(), `${q.id}: ${fact.from}`);
       } else {
         assert.equal(expected, actual, `${q.id}: ${fact.from}`);
@@ -401,13 +409,6 @@ async function main() {
   await check("the icons have the right sizes", iconCheck);
   await check("the Teams package is complete, stays outside and hides the ID", packageCheck);
   await check("no app ID is in teams and scripts", idCheck);
-
-  // TEMPORARY: facts to choose the questions from.
-  for (const s of SURVEYS_BY_DATE_DESC) {
-    if (s.facilityId === "fleming-island" || s.deficiencies.some((d) => d.severity === "Immediate jeopardy" || d.ftag === "F0686"))
-      console.log(s.facilityId, s.pocStatus, s.deficiencies.map((d) => `${d.ftag} ${d.scopeSeverity} "${d.narrative.slice(0, 60)}"`).join(" | "));
-  }
-  console.log(SURVEYS.length, "surveys");
 
   console.log(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) failed.`);
   process.exit(failures === 0 ? 0 : 1);
