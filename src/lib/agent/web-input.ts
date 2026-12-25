@@ -4,7 +4,14 @@
  * The chat window loads this file too: type imports and errors.ts only.
  */
 import type { UIMessage, UIMessageChunk } from "ai";
-import { AgentTimeoutError, finishMessage, NO_TEXT_MESSAGE, userMessageFor } from "./errors";
+import {
+  AgentTimeoutError,
+  finishMessage,
+  isFilterMessage,
+  NO_TEXT_MESSAGE,
+  userMessageFor,
+} from "./errors";
+import type { StoredMsg } from "./memory";
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
@@ -30,11 +37,11 @@ export function textOf({ parts, content }: { parts?: unknown; content?: unknown 
   return typeof text === "string" ? text.trim() : "";
 }
 
-export function cutText(text: string): string {
+function cutText(text: string): string {
   return text.trim().slice(0, MAX_CHARS).trimEnd();
 }
 
-export function textMessage(id: string, role: "user" | "assistant", text: string): UIMessage {
+function textMessage(id: string, role: "user" | "assistant", text: string): UIMessage {
   return { id, role, parts: [{ type: "text", text }] };
 }
 
@@ -54,12 +61,64 @@ export function cleanMessages(raw: unknown): UIMessage[] {
     .slice(-MAX_MESSAGES);
 }
 
+/** The mark that withClearErrors puts on an answer. Only the chat window reads it. */
+const BLOCKED = { blocked: true };
+
+const isBlocked = ({ metadata }: UIMessage) =>
+  (metadata as Partial<typeof BLOCKED> | undefined)?.blocked === true;
+
+/**
+ * Leaves out every question that the content filter blocked, with its partial
+ * answer. The filter checks the whole request, so the old text could block all
+ * following questions too. Unanswered questions directly before it were in the
+ * same request and may be the reason, so they go as well.
+ */
+function withoutBlocked(messages: UIMessage[]): UIMessage[] {
+  const kept: UIMessage[] = [];
+  for (const message of messages) {
+    if (!isBlocked(message)) kept.push(message);
+    else while (kept.at(-1)?.role === "user") kept.pop();
+  }
+  return kept;
+}
+
 /**
  * What the chat window sends: only what cleanMessages would keep on the server.
  * Tool results would make a long chat larger than the size limit of the route.
  */
 export function chatRequest({ body, messages }: { body?: object; messages: UIMessage[] }): { body: object } {
-  return { body: { ...body, messages: cleanMessages(messages) } };
+  return { body: { ...body, messages: cleanMessages(withoutBlocked(messages)) } };
+}
+
+/**
+ * One conversation from the stored thread and the messages of the window, both
+ * at most MAX_MESSAGES long. The thread keeps its order, because it can have
+ * newer messages from Teams. What only the window has (failed questions, partial
+ * answers) stays behind the window message before it. The new question is last.
+ */
+export function joinChats(stored: StoredMsg[], fromWindow: UIMessage[]): UIMessage[] {
+  const groups = new Map<number, UIMessage[]>(); // by place in the stored thread
+  const unplaced: UIMessage[] = [];
+  let group = unplaced;
+  for (const message of fromWindow.slice(0, -1)) {
+    const text = textOf(message);
+    const place = stored.findIndex(
+      (m, i) => !groups.has(i) && m.surface === "web" && m.role === message.role && cutText(m.text) === text,
+    );
+    if (place < 0) {
+      group.push(message);
+    } else {
+      group = [...unplaced.splice(0), message];
+      groups.set(place, group);
+    }
+  }
+  const thread = stored.flatMap((m, i) => groups.get(i) ?? [textMessage(`h-${i}`, m.role, m.text)]);
+
+  // Only when both have nothing in common. An answered question is stored, so when
+  // it is missing in a full thread, it is older than all messages there.
+  const isOlder = stored.length >= MAX_MESSAGES && unplaced.some((m) => m.role === "assistant");
+  const earlier = isOlder ? [...unplaced, ...thread] : [...thread, ...unplaced];
+  return [...earlier, ...fromWindow.slice(-1)];
 }
 
 /* ── answer to the browser ─────────────────────────────────────────── */
@@ -94,7 +153,7 @@ function errorIn(part: UIMessageChunk): string | null {
 /**
  * Gives every answer that did not finish normally or has no text exactly one
  * `error` part with a clear sentence. The browser stops reading there and keeps
- * the text it has.
+ * the text it has, so the mark for the content filter comes before it.
  */
 export function withClearErrors(
   source: ReadableStream<UIMessageChunk>,
@@ -107,6 +166,9 @@ export function withClearErrors(
         if (part.type === "text-delta" && part.delta.trim()) hasText = true;
         const errorText = errorIn(part) ?? (part.type === "finish" && !hasText ? NO_TEXT_MESSAGE : null);
         if (errorText && !errorSent) {
+          if (isFilterMessage(errorText)) {
+            controller.enqueue({ type: "message-metadata", messageMetadata: BLOCKED });
+          }
           controller.enqueue({ type: "error", errorText });
           errorSent = true;
         }

@@ -23,9 +23,8 @@ import { userMessageFor } from "@/lib/agent/errors";
 import { appendThread, loadThread } from "@/lib/agent/memory";
 import {
   cleanMessages,
-  cutText,
   isWebThreadKey,
-  textMessage,
+  joinChats,
   textOf,
   withClearErrors,
 } from "@/lib/agent/web-input";
@@ -71,19 +70,14 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "threadKey must be web-<uuid>" }, { status: 400 });
   }
 
-  // Cross-surface memory: prepend the stored thread (minus turns the client
-  // already carries) so a conversation started in Teams continues here.
+  // Cross-surface memory: a conversation in Teams continues here.
   const stored = threadKey ? await loadThread(threadKey) : [];
-  const clientTexts = new Set(clientMessages.map(textOf));
-  const history = stored
-    .filter((m) => !clientTexts.has(cutText(m.text)))
-    .map((m, i) => textMessage(`h-${i}`, m.role, m.text));
 
   let failed = false;
   const run = async (): Promise<ReadableStream<UIMessageChunk>> =>
     createAgentUIStream({
       agent: buildAgent("web", userTag(ip)),
-      uiMessages: [...history, ...clientMessages],
+      uiMessages: joinChats(stored, clientMessages),
       abortSignal: req.signal,
       timeout: RUN_LIMIT_MS,
       sendReasoning: false,

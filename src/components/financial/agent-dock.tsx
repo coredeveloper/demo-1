@@ -368,6 +368,9 @@ function MessageView({ message }: { message: UIMessage }) {
     );
   }
 
+  // A question that the content filter refused leaves an answer with nothing to show.
+  if (message.parts.every((p) => p.type === "step-start")) return null;
+
   const tools = message.parts
     .filter((p) => p.type.startsWith("tool-") || p.type === "dynamic-tool")
     .map((p) => p.type.replace(/^tool-/, "") as string);

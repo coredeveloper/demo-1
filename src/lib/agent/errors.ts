@@ -113,3 +113,8 @@ export function finishMessage(reason: string | undefined): string | null {
       return "The answer ended early, so please try again.";
   }
 }
+
+/** True for the two sentences about the content filter. */
+export function isFilterMessage(sentence: string): boolean {
+  return sentence === MESSAGES["blocked-text"] || sentence === finishMessage("content-filter");
+}
