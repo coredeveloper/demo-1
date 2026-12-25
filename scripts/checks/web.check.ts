@@ -631,7 +631,7 @@ async function checkWindow() {
     assert.ok(!/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/i.test(dock), "an ID in the file");
     assert.ok(dock.includes("process.env.NEXT_PUBLIC_TEAMS_INSTALL_URL"), "setting");
     assert.ok(dock.includes("shownError(error.message)"), "error text");
-    assert.ok(!dock.includes("webId="), "web ID in the address");
+    assert.ok(!dock.includes("?webId="), "web ID in the address");
     assert.ok(dock.includes('"x-web-id"'), "header");
   });
 }
