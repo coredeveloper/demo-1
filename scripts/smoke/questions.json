@@ -1,6 +1,11 @@
 {
   "forbidAlways": ["\\[object Object\\]", "\\bundefined\\b", "\\bNaN\\b", "</?at>"],
   "forbidRefusal": ["can't answer this with confidence"],
+  "surveyPage": { "route": "/surveys/survey-fleming-island-25-20000", "facility": "Pruitthealth Fleming Island" },
+  "labels": [
+    ["Skilled Nursing|\\bSNF\\b", "Assisted Living", "Home Health", "Hospice", "Rehab"],
+    ["Georgia|\\bGA\\b", "Florida|\\bFL\\b", "North Carolina|\\bNC\\b", "South Carolina|\\bSC\\b", "Tennessee|\\bTN\\b", "Maryland|\\bMD\\b"]
+  ],
   "questions": [
     {
       "id": "margin-by-line",

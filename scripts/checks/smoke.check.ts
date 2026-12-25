@@ -599,26 +599,31 @@ const manifestWithoutId = () => JSON.parse(template().replaceAll("{{BOT_ID}}", N
 
 type Load = (url: string, init?: RequestInit) => Promise<Response>;
 
-async function officialSchema(load: Load): Promise<Record<string, unknown>> {
+async function officialSchema(load: Load, print: (line: string) => void): Promise<Record<string, unknown> | null> {
   for (let attempt = 1; ; attempt++) {
     try {
       const res = await load(SCHEMA_URL, { signal: AbortSignal.timeout(15_000) });
       assert.equal(res.status, 200, "status of the schema");
       return (await res.json()) as Record<string, unknown>;
     } catch (e) {
-      if (attempt === 3) throw new Error(`the official schema could not be loaded: ${e}`);
+      if (attempt < 3) continue;
+      print(`::warning::the Teams manifest was not compared with the official schema, it could not be loaded: ${e}`);
+      return null;
     }
   }
 }
 
 async function manifestCheck(load: Load = fetch, print: (line: string) => void = console.log) {
   const manifest = manifestWithoutId();
-  const schema = await officialSchema(load);
-  // It says draft-04 but uses "const", so it is read with the newer rules.
-  delete schema.$schema;
-  const validate = new Ajv({ allErrors: true, unknownFormats: "ignore" }).compile(schema);
-  assert.ok(validate(manifest), JSON.stringify(validate.errors, null, 2));
-  assert.ok(!validate({ ...manifest, manifestVersion: "1.29" }), "the schema accepts everything");
+  const schema = await officialSchema(load, print);
+  // Without the web site of Microsoft only this comparison is missing. A deployment must not depend on it.
+  if (schema) {
+    // It says draft-04 but uses "const", so it is read with the newer rules.
+    delete schema.$schema;
+    const validate = new Ajv({ allErrors: true, unknownFormats: "ignore" }).compile(schema);
+    assert.ok(validate(manifest), JSON.stringify(validate.errors, null, 2));
+    assert.ok(!validate({ ...manifest, manifestVersion: "1.29" }), "the schema accepts everything");
+  }
 
   assert.equal(manifest.$schema, SCHEMA_URL);
   assert.equal(manifest.bots.length, 1);
