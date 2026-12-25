@@ -10,13 +10,13 @@ import { z } from "zod";
 import {
   FACILITIES,
   FTAGS,
-  SURVEYS_BY_DATE_DESC,
   categoryFor,
   dashboardKpis,
   ftagFrequency,
   getFacility,
   getFtag,
   getSurvey,
+  newestFirst,
   scopeSeverityBand,
   severityCounts,
   surveysByFacility,
@@ -56,7 +56,8 @@ function surveySummary(s: Survey) {
   };
 }
 
-export const surveyTools = {
+/** `surveys` is the list of one day, so all tool calls of one question see the same dates. */
+export const surveyTools = (surveys: Survey[]) => ({
   list_surveys: tool({
     description:
       "List CMS-2567 surveys from the survey dataset, newest first. status='open' (default) lists surveys whose Plan of Correction is not yet submitted; 'submitted' the rest; 'all' both. Optionally filter to one facility by name, city, or id.",
@@ -66,7 +67,7 @@ export const surveyTools = {
       limit: z.number().int().min(1).max(30).optional(),
     }),
     execute: async ({ status = "open", facility, limit = 15 }) => {
-      let rows = SURVEYS_BY_DATE_DESC;
+      let rows = newestFirst(surveys);
       if (facility) {
         const f = findFacility(facility);
         if (!f) return { error: `No facility matching "${facility}". Facilities: ${FACILITIES.map((x) => x.name).join(", ")}` };
@@ -96,7 +97,7 @@ export const surveyTools = {
       limit: z.number().int().min(1).max(30).optional(),
     }),
     execute: async ({ ftag, state, severity, dueWithinDays, limit = 15 }) => {
-      let rows = SURVEYS_BY_DATE_DESC;
+      let rows = newestFirst(surveys);
       if (ftag) {
         const code = ftag.trim().toUpperCase();
         rows = rows.filter((s) => s.deficiencies.some((d) => d.ftag === code));
@@ -133,7 +134,7 @@ export const surveyTools = {
       includeNarratives: z.boolean().optional(),
     }),
     execute: async ({ surveyId, includeNarratives = false }) => {
-      const s = getSurvey(surveyId.trim());
+      const s = getSurvey(surveyId.trim(), surveys);
       if (!s) return { error: `Unknown survey id: ${surveyId}` };
       const f = getFacility(s.facilityId);
       return {
@@ -186,7 +187,7 @@ export const surveyTools = {
     execute: async ({ query }) => {
       const f = findFacility(query);
       if (!f) return { error: `No facility matching "${query}". Facilities: ${FACILITIES.map((x) => x.name).join(", ")}` };
-      const history = surveysByFacility(f.id);
+      const history = surveysByFacility(f.id, surveys);
       const tagCounts = new Map<string, number>();
       for (const s of history)
         for (const d of s.deficiencies)
@@ -234,7 +235,7 @@ export const surveyTools = {
         }));
       return {
         _source: SOURCE,
-        kpis: dashboardKpis(),
+        kpis: dashboardKpis(Date.now(), surveys),
         mostCitedFtags: freq,
         severityDistribution: Object.fromEntries(severityCounts()),
         facilities: FACILITIES.map((f) => ({ id: f.id, name: f.name, state: f.state })),
@@ -260,4 +261,4 @@ export const surveyTools = {
       return { _source: SOURCE, ...result.payload };
     },
   }),
-};
+});

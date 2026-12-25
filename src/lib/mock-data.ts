@@ -273,10 +273,10 @@ type BuildOpts = {
   forcePocStatus?: PocStatus;
 };
 
-function buildSurvey(seed: number, idx: number, opts: BuildOpts = {}): Survey {
+function buildSurvey(now: Date, seed: number, idx: number, opts: BuildOpts = {}): Survey {
   const rand = rng(seed);
   const facility = FACILITIES[idx % FACILITIES.length]!;
-  const surveyDate = new Date();
+  const surveyDate = new Date(now);
   if (opts.daysBack !== undefined) {
     surveyDate.setDate(surveyDate.getDate() - opts.daysBack);
   } else {
@@ -378,7 +378,7 @@ function buildSurvey(seed: number, idx: number, opts: BuildOpts = {}): Survey {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Public exports — generated once at module load (deterministic).
+// The 30 surveys — deterministic: another day moves the dates and nothing else.
 //
 // Distribution after Pass-1 audit rebalance:
 //   • 25 historical surveys spread across last 12 months (mostly POC submitted)
@@ -388,10 +388,6 @@ function buildSurvey(seed: number, idx: number, opts: BuildOpts = {}): Survey {
 // (4d → due+6, 9d → due+1) plus an overdue one (14d → due-4) for variety.
 // ─────────────────────────────────────────────────────────────────────────────
 const SEED_BASE = 2026_05_09;
-
-const _historical: Survey[] = Array.from({ length: 25 }, (_, i) =>
-  buildSurvey(SEED_BASE + i * 7, i),
-);
 
 // Hero survey (recent Fleming Island, idx 25) — hand-authored so the live demo
 // walks the citations Minesh asked for: care planning, infection control,
@@ -436,11 +432,15 @@ const RECENT_PROFILES: BuildOpts[] = [
   { daysBack: 21, biasOpen: true },
 ];
 
-const _recent: Survey[] = RECENT_PROFILES.map((p, i) =>
-  buildSurvey(SEED_BASE + (25 + i) * 7, 25 + i, p),
-);
-
-const _surveys: Survey[] = [..._historical, ..._recent];
+function buildSurveys(now: Date): Survey[] {
+  const historical = Array.from({ length: 25 }, (_, i) => buildSurvey(now, SEED_BASE + i * 7, i));
+  const recent = RECENT_PROFILES.map((p, i) =>
+    buildSurvey(now, SEED_BASE + (25 + i) * 7, 25 + i, p),
+  );
+  const surveys = [...historical, ...recent];
+  attachSamplePdfs(surveys, recent);
+  return surveys;
+}
 
 // Attach the real CMS-2567 sample PDFs we ship so the PDF viewer tab shows
 // actual source material on multiple records (and the pipeline survey-picker
@@ -448,46 +448,77 @@ const _surveys: Survey[] = [..._historical, ..._recent];
 // Fleming-Island.pdf to the latest Fleming Island survey (its native match)
 // and Arabella.pdf to a different recent survey (same form layout, different
 // facility — illustrative for demo purposes).
-const recentFleming = _recent.find((s) => s.facilityId === "fleming-island");
-if (recentFleming) {
-  recentFleming.pdfPath = "/samples/fleming-island-f0677.pdf";
-  // Pre-seed one completed corrective action with an evidence trail so the
-  // tracking story ("done since the survey, logged by the DON") shows live —
-  // even though the rest of this fresh draft is still "not started".
-  const base = new Date(recentFleming.surveyDate);
-  const walk = recentFleming.pocActivities.find((a) => a.citation.exemplarFtag === "F0689");
-  if (walk) {
-    walk.status = "complete";
-    walk.evidence = [0, 1].map((d) => ({
-      date: new Date(base.getTime() + d * 86_400_000).toISOString().slice(0, 10),
-      by: "Sarah Okafor, DON",
-    }));
+function attachSamplePdfs(surveys: Survey[], recent: Survey[]) {
+  const recentFleming = recent.find((s) => s.facilityId === "fleming-island");
+  if (recentFleming) {
+    recentFleming.pdfPath = "/samples/fleming-island-f0677.pdf";
+    // Pre-seed one completed corrective action with an evidence trail so the
+    // tracking story ("done since the survey, logged by the DON") shows live —
+    // even though the rest of this fresh draft is still "not started".
+    const base = new Date(recentFleming.surveyDate);
+    const walk = recentFleming.pocActivities.find((a) => a.citation.exemplarFtag === "F0689");
+    if (walk) {
+      walk.status = "complete";
+      walk.evidence = [0, 1].map((d) => ({
+        date: new Date(base.getTime() + d * 86_400_000).toISOString().slice(0, 10),
+        by: "Sarah Okafor, DON",
+      }));
+    }
+  } else {
+    const anyFleming = surveys.find((s) => s.facilityId === "fleming-island");
+    if (anyFleming) anyFleming.pdfPath = "/samples/fleming-island-f0677.pdf";
   }
-} else {
-  const anyFleming = _surveys.find((s) => s.facilityId === "fleming-island");
-  if (anyFleming) anyFleming.pdfPath = "/samples/fleming-island-f0677.pdf";
+
+  const recentLafayette = recent.find((s) => s.facilityId === "lafayette");
+  if (recentLafayette) {
+    recentLafayette.pdfPath = "/samples/arabella-grand-bay.pdf";
+  } else {
+    const anyLafayette = surveys.find((s) => s.facilityId === "lafayette");
+    if (anyLafayette) anyLafayette.pdfPath = "/samples/arabella-grand-bay.pdf";
+  }
 }
 
-const recentLafayette = _recent.find((s) => s.facilityId === "lafayette");
-if (recentLafayette) {
-  recentLafayette.pdfPath = "/samples/arabella-grand-bay.pdf";
-} else {
-  const anyLafayette = _surveys.find((s) => s.facilityId === "lafayette");
-  if (anyLafayette) anyLafayette.pdfPath = "/samples/arabella-grand-bay.pdf";
+export function newestFirst(surveys: Survey[]): Survey[] {
+  return [...surveys].sort(
+    (a, b) => new Date(b.surveyDate).getTime() - new Date(a.surveyDate).getTime(),
+  );
 }
 
-export const SURVEYS: Survey[] = _surveys;
+let builtOn = "";
+let current: Survey[] = [];
 
-export const SURVEYS_BY_DATE_DESC = [...SURVEYS].sort(
-  (a, b) => new Date(b.surveyDate).getTime() - new Date(a.surveyDate).getTime(),
-);
+/** The same list, newest first, and replaced together with it. RecentSurveys on the start page reads it. */
+export let SURVEYS_BY_DATE_DESC: Survey[] = [];
+
+/**
+ * The surveys of the current day. Code on the server uses this list, because the
+ * server runs for days. A new day makes new lists and never changes an old one,
+ * so a question that is still running keeps its data.
+ */
+export function currentSurveys(): Survey[] {
+  const now = new Date();
+  const day = now.toDateString(); // local time, like the dates of the surveys
+  if (day !== builtOn) {
+    current = buildSurveys(now);
+    SURVEYS_BY_DATE_DESC = newestFirst(current);
+    builtOn = day;
+  }
+  return current;
+}
+
+/** The surveys of the day on which this file was loaded, for pages that run in the browser. */
+export const SURVEYS: Survey[] = currentSurveys();
 
 export function getFacility(id: string): Facility | undefined {
   return FACILITIES.find((f) => f.id === id);
 }
 
-export function getSurvey(id: string): Survey | undefined {
-  return SURVEYS.find((s) => s.id === id);
+/** `survey-<facility>-<number>` is unique. The day behind it depends on date and time zone. */
+const withoutDay = (id: string) => id.replace(/-\d+$/, "");
+
+export function getSurvey(id: string, surveys = currentSurveys()): Survey | undefined {
+  const wanted = withoutDay(id);
+  return surveys.find((s) => withoutDay(s.id) === wanted);
 }
 
 export function getFtag(code: string): FTag | undefined {
@@ -509,7 +540,8 @@ const SEVERITY_WEIGHT_POINTS: Record<Severity, number> = {
 
 /** Severity-weighted citation score for a facility (higher = more enforcement risk). */
 export function facilitySeverityWeight(facilityId: string): number {
-  return SURVEYS.filter((s) => s.facilityId === facilityId)
+  return currentSurveys()
+    .filter((s) => s.facilityId === facilityId)
     .flatMap((s) => s.deficiencies)
     .reduce((sum, d) => sum + SEVERITY_WEIGHT_POINTS[d.severity], 0);
 }
@@ -543,15 +575,15 @@ export function citationGroupsForSurvey(survey: Survey): CitationGroup[] {
 
 /** All citation groups for a facility's open (or all) surveys — the roadmap feed. */
 export function citationGroupsForFacility(facilityId: string, openOnly = true): CitationGroup[] {
-  return SURVEYS.filter(
+  return currentSurveys().filter(
     (s) => s.facilityId === facilityId && (!openOnly || s.pocStatus !== "POC submitted"),
   )
     .sort((a, b) => new Date(b.surveyDate).getTime() - new Date(a.surveyDate).getTime())
     .flatMap((s) => citationGroupsForSurvey(s));
 }
 
-export function surveysByFacility(facilityId: string): Survey[] {
-  return SURVEYS.filter((s) => s.facilityId === facilityId);
+export function surveysByFacility(facilityId: string, surveys = currentSurveys()): Survey[] {
+  return surveys.filter((s) => s.facilityId === facilityId);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -561,7 +593,7 @@ export function ftagCountsByFacility(): Map<string, Map<string, number>> {
   // facilityId -> ftag -> count
   const out = new Map<string, Map<string, number>>();
   for (const f of FACILITIES) out.set(f.id, new Map());
-  for (const s of SURVEYS) {
+  for (const s of currentSurveys()) {
     for (const d of s.deficiencies) {
       const m = out.get(s.facilityId)!;
       m.set(d.ftag, (m.get(d.ftag) ?? 0) + 1);
@@ -572,7 +604,7 @@ export function ftagCountsByFacility(): Map<string, Map<string, number>> {
 
 export function severityCounts(): Map<Severity, number> {
   const m = new Map<Severity, number>();
-  for (const s of SURVEYS) {
+  for (const s of currentSurveys()) {
     for (const d of s.deficiencies) {
       m.set(d.severity, (m.get(d.severity) ?? 0) + 1);
     }
@@ -582,7 +614,7 @@ export function severityCounts(): Map<Severity, number> {
 
 export function ftagFrequency(): Map<string, number> {
   const m = new Map<string, number>();
-  for (const s of SURVEYS) {
+  for (const s of currentSurveys()) {
     for (const d of s.deficiencies) {
       m.set(d.ftag, (m.get(d.ftag) ?? 0) + 1);
     }
@@ -598,16 +630,16 @@ export function ftagFrequency(): Map<string, number> {
  * render path produces hydration mismatches (server timestamp ≠ client
  * timestamp). Pages that need these values use a small client wrapper.
  */
-export function dashboardKpis(now: number = Date.now()) {
-  const open = SURVEYS.filter((s) => s.pocStatus !== "POC submitted").length;
+export function dashboardKpis(now: number = Date.now(), surveys = currentSurveys()) {
+  const open = surveys.filter((s) => s.pocStatus !== "POC submitted").length;
   // "Urgent" = due within 7 days, OR already overdue and not yet submitted.
-  const urgent = SURVEYS.filter((s) => {
+  const urgent = surveys.filter((s) => {
     if (s.pocStatus === "POC submitted") return false;
     const days = (new Date(s.pocDueDate).getTime() - now) / 86_400_000;
     return days <= 7;
   }).length;
-  const totalDeficiencies = SURVEYS.reduce((acc, s) => acc + s.deficiencies.length, 0);
-  const ijCount = SURVEYS.reduce(
+  const totalDeficiencies = surveys.reduce((acc, s) => acc + s.deficiencies.length, 0);
+  const ijCount = surveys.reduce(
     (acc, s) => acc + s.deficiencies.filter((d) => d.severity === "Immediate jeopardy").length,
     0,
   );

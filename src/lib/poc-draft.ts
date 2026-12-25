@@ -59,7 +59,8 @@ export function draftPoc(body: PocDraftRequest): PocDraftResult {
   let facility = body.facility ?? null;
   let severity: string | null = null;
   let grade: string | null = null;
-  if (body.surveyId) {
+  // The public endpoint passes on any JSON.
+  if (typeof body.surveyId === "string") {
     const survey = getSurvey(body.surveyId);
     if (survey) {
       facility = getFacility(survey.facilityId)?.name ?? facility;

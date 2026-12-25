@@ -7,6 +7,7 @@
  */
 import type { OpenAILanguageModelResponsesOptions } from "@ai-sdk/azure";
 import { ToolLoopAgent, isStepCount, type LanguageModelUsage } from "ai";
+import { currentSurveys } from "@/lib/mock-data";
 import { errorKind } from "./errors";
 import { agentModel, modelName, type ModelTest } from "./model";
 import { systemPrompt, type Surface } from "./system-prompt";
@@ -14,10 +15,21 @@ import { surveyTools } from "./tools-survey";
 import { financialTools } from "./tools-financial";
 
 /**
+ * Without `strict: false` the model service makes optional fields required, and
+ * the model fills them with 0 or "".
+ */
+function notStrict<T extends Record<string, object>>(tools: T): T {
+  const copy: Record<string, object> = {};
+  for (const [name, tool] of Object.entries(tools)) copy[name] = { ...tool, strict: false };
+  return copy as T;
+}
+
+/**
  * Build one agent per answer: it measures the time of that answer. `userKey` is
  * a userTag and only goes into the log. `test` is only for check scripts.
  */
 export function buildAgent(surface: Surface, userKey?: string, test?: ModelTest) {
+  const tools = notStrict({ ...surveyTools(currentSurveys()), ...financialTools });
   let startedAt = Date.now();
   let failed = false;
 
@@ -37,7 +49,7 @@ export function buildAgent(surface: Surface, userKey?: string, test?: ModelTest)
     ...errorLog,
     model: agentModel(test),
     instructions: systemPrompt(surface),
-    tools: { ...surveyTools, ...financialTools },
+    tools,
     stopWhen: isStepCount(8),
     maxOutputTokens: Number(process.env.AI_MAX_OUTPUT_TOKENS) || 8000,
     maxRetries: 1,
