@@ -1,0 +1,780 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2018-05-01/subscriptionDeploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": { "description": "Azure resources of the PruittHealth demo app. See README.md in this folder." },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "allowedValues": ["eastus2"],
+      "metadata": { "description": "Region of all resources except the web app and its plan." }
+    },
+    "webLocation": {
+      "type": "string",
+      "allowedValues": ["eastus2", "eastus"],
+      "metadata": { "description": "Region of the web app and its plan. eastus is the approved replacement if East US 2 refuses B1." }
+    },
+    "modelName": {
+      "type": "string",
+      "allowedValues": ["gpt-5.6-terra", "gpt-5.4"],
+      "metadata": { "description": "Model. The deployment, the gateway alias and the app setting AI_DEPLOYMENT all use this name." }
+    },
+    "modelVersion": {
+      "type": "string",
+      "allowedValues": ["2026-07-09", "2026-03-05"],
+      "metadata": { "description": "Version of the model: 2026-07-09 for gpt-5.6-terra, 2026-03-05 for gpt-5.4." }
+    },
+    "modelCapacity": {
+      "type": "int",
+      "allowedValues": [100, 50, 30],
+      "metadata": { "description": "Model capacity in units of 1,000 tokens a minute." }
+    },
+    "directFoundry": {
+      "type": "bool",
+      "metadata": { "description": "true sends the app to Foundry without the gateway. Then the dollar limits do not work. This needs a new approval." }
+    },
+    "dayCostLimitUsd": {
+      "type": "string",
+      "minLength": 1,
+      "metadata": { "description": "Dollar limit a day in the gateway. Text, so that values like 0.01 are possible." }
+    },
+    "monthCostLimitUsd": {
+      "type": "string",
+      "minLength": 1,
+      "metadata": { "description": "Dollar limit a month in the gateway. Text for the same reason." }
+    },
+    "modelCallsPerDay": {
+      "type": "int",
+      "minValue": 0,
+      "metadata": { "description": "Model requests a day that the app allows. 0 refuses all." }
+    },
+    "maxOutputTokens": {
+      "type": "int",
+      "minValue": 16,
+      "maxValue": 25000,
+      "metadata": { "description": "Output limit of one model request." }
+    },
+    "reasoningEffort": {
+      "type": "string",
+      "allowedValues": ["low", "medium"],
+      "metadata": { "description": "Reasoning effort of the model." }
+    },
+    "botAppId": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "metadata": { "description": "App ID of the Entra app of the bot. Give it on the command line and never write it into a file." }
+    },
+    "deployBudget": {
+      "type": "bool",
+      "metadata": { "description": "true creates the budget. Set it to false when the budget exists." }
+    },
+    "budgetStartDate": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 10,
+      "metadata": { "description": "First day of the current month as yyyy-MM-dd. Used only with deployBudget=true." }
+    },
+    "alertEmail": {
+      "type": "securestring",
+      "metadata": { "description": "Address for the budget alert. It is in the local parameter file outside the repository." }
+    },
+    "teamTag": {
+      "type": "string",
+      "metadata": { "description": "Value of the tag Team." }
+    },
+    "costCenterTag": {
+      "type": "string",
+      "metadata": { "description": "Value of the tag CostCenter." }
+    }
+  },
+  "variables": {
+    "tags": {
+      "Project": "pruitthealth-demo",
+      "Team": "[parameters('teamTag')]",
+      "CostCenter": "[parameters('costCenterTag')]",
+      "Environment": "dev",
+      "ManagedBy": "ARM template"
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Resources/resourceGroups",
+      "apiVersion": "2024-03-01",
+      "name": "rg-pruitthealth-demo-dev",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]"
+    },
+    {
+      "comments": "Everything inside the resource group. Mode Incremental never deletes a resource.",
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "hosting",
+      "resourceGroup": "rg-pruitthealth-demo-dev",
+      "dependsOn": ["[subscriptionResourceId('Microsoft.Resources/resourceGroups', 'rg-pruitthealth-demo-dev')]"],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": { "scope": "inner" },
+        "parameters": {
+          "location": { "value": "[parameters('location')]" },
+          "webLocation": { "value": "[parameters('webLocation')]" },
+          "modelName": { "value": "[parameters('modelName')]" },
+          "modelVersion": { "value": "[parameters('modelVersion')]" },
+          "modelCapacity": { "value": "[parameters('modelCapacity')]" },
+          "directFoundry": { "value": "[parameters('directFoundry')]" },
+          "dayCostLimitUsd": { "value": "[parameters('dayCostLimitUsd')]" },
+          "monthCostLimitUsd": { "value": "[parameters('monthCostLimitUsd')]" },
+          "modelCallsPerDay": { "value": "[parameters('modelCallsPerDay')]" },
+          "maxOutputTokens": { "value": "[parameters('maxOutputTokens')]" },
+          "reasoningEffort": { "value": "[parameters('reasoningEffort')]" },
+          "botAppId": { "value": "[parameters('botAppId')]" },
+          "deployBudget": { "value": "[parameters('deployBudget')]" },
+          "budgetStartDate": { "value": "[parameters('budgetStartDate')]" },
+          "alertEmail": { "value": "[parameters('alertEmail')]" },
+          "tags": { "value": "[variables('tags')]" },
+          "userObjectId": { "value": "[deployer().objectId]" }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "location": { "type": "string" },
+            "webLocation": { "type": "string" },
+            "modelName": { "type": "string" },
+            "modelVersion": { "type": "string" },
+            "modelCapacity": { "type": "int" },
+            "directFoundry": { "type": "bool" },
+            "dayCostLimitUsd": { "type": "string" },
+            "monthCostLimitUsd": { "type": "string" },
+            "modelCallsPerDay": { "type": "int" },
+            "maxOutputTokens": { "type": "int" },
+            "reasoningEffort": { "type": "string" },
+            "botAppId": { "type": "string" },
+            "deployBudget": { "type": "bool" },
+            "budgetStartDate": { "type": "string" },
+            "alertEmail": { "type": "securestring" },
+            "tags": { "type": "object" },
+            "userObjectId": { "type": "string" }
+          },
+          "variables": { "gatewayModelName": "[replace(parameters('modelName'), '.', '-')]" },
+          "resources": [
+            {
+              "comments": "Logs of the web app. At most 0.2 GB a day, kept for 30 days.",
+              "type": "Microsoft.OperationalInsights/workspaces",
+              "apiVersion": "2023-09-01",
+              "name": "log-pruitthealth-demo-dev",
+              "location": "[parameters('location')]",
+              "tags": "[parameters('tags')]",
+              "properties": {
+                "sku": { "name": "PerGB2018" },
+                "retentionInDays": 30,
+                "workspaceCapping": { "dailyQuotaGb": "[json('0.2')]" }
+              }
+            },
+            {
+              "comments": "Chat memory and the daily counter. No account keys, no public access.",
+              "type": "Microsoft.Storage/storageAccounts",
+              "apiVersion": "2023-05-01",
+              "name": "stpruitthealthdemodev",
+              "location": "[parameters('location')]",
+              "tags": "[parameters('tags')]",
+              "kind": "StorageV2",
+              "sku": { "name": "Standard_LRS" },
+              "properties": {
+                "allowBlobPublicAccess": false,
+                "allowSharedKeyAccess": false,
+                "minimumTlsVersion": "TLS1_2",
+                "supportsHttpsTrafficOnly": true,
+                "accessTier": "Hot"
+              }
+            },
+            {
+              "comments": "Private container for all app data.",
+              "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+              "apiVersion": "2023-05-01",
+              "name": "stpruitthealthdemodev/default/agent-memory",
+              "dependsOn": ["[resourceId('Microsoft.Storage/storageAccounts', 'stpruitthealthdemodev')]"],
+              "properties": { "publicAccess": "None" }
+            },
+            {
+              "comments": "Deletes pairing codes after 1 day, chats after 30 days and counters after 60 days.",
+              "type": "Microsoft.Storage/storageAccounts/managementPolicies",
+              "apiVersion": "2023-05-01",
+              "name": "stpruitthealthdemodev/default",
+              "dependsOn": ["[resourceId('Microsoft.Storage/storageAccounts', 'stpruitthealthdemodev')]"],
+              "properties": {
+                "policy": {
+                  "rules": [
+                    {
+                      "name": "expire-pair-codes",
+                      "type": "Lifecycle",
+                      "enabled": true,
+                      "definition": {
+                        "filters": {
+                          "blobTypes": ["blockBlob"],
+                          "prefixMatch": ["agent-memory/pair/"]
+                        },
+                        "actions": {
+                          "baseBlob": {
+                            "delete": { "daysAfterModificationGreaterThan": 1 }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "expire-memory",
+                      "type": "Lifecycle",
+                      "enabled": true,
+                      "definition": {
+                        "filters": {
+                          "blobTypes": ["blockBlob"],
+                          "prefixMatch": ["agent-memory/chat/", "agent-memory/map/", "agent-memory/rmap/"]
+                        },
+                        "actions": {
+                          "baseBlob": {
+                            "delete": { "daysAfterModificationGreaterThan": 30 }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "expire-usage",
+                      "type": "Lifecycle",
+                      "enabled": true,
+                      "definition": {
+                        "filters": {
+                          "blobTypes": ["blockBlob"],
+                          "prefixMatch": ["agent-memory/usage/"]
+                        },
+                        "actions": {
+                          "baseBlob": {
+                            "delete": { "daysAfterModificationGreaterThan": 60 }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "comments": "Identity of the web app. The Teams bot also signs in with it.",
+              "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+              "apiVersion": "2023-01-31",
+              "name": "id-pruitthealth-demo-app",
+              "location": "[parameters('location')]",
+              "tags": "[parameters('tags')]"
+            },
+            {
+              "comments": "Identity that GitHub Actions uses to deploy the app package.",
+              "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+              "apiVersion": "2023-01-31",
+              "name": "id-pruitthealth-demo-deploy",
+              "location": "[parameters('location')]",
+              "tags": "[parameters('tags')]"
+            },
+            {
+              "comments": "GitHub may use this identity only from the environment azure-dev of this repository.",
+              "type": "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials",
+              "apiVersion": "2023-01-31",
+              "name": "id-pruitthealth-demo-deploy/github-azure-dev",
+              "dependsOn": ["[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-deploy')]"],
+              "properties": {
+                "issuer": "https://token.actions.githubusercontent.com",
+                "subject": "repo:coredeveloper/demo-1:environment:azure-dev",
+                "audiences": ["api://AzureADTokenExchange"]
+              }
+            },
+            {
+              "comments": "Microsoft Foundry resource. Keys are switched off.",
+              "type": "Microsoft.CognitiveServices/accounts",
+              "apiVersion": "2025-06-01",
+              "name": "aif-pruitthealth-demo-dev",
+              "location": "[parameters('location')]",
+              "tags": "[parameters('tags')]",
+              "kind": "AIServices",
+              "sku": { "name": "S0" },
+              "identity": { "type": "SystemAssigned" },
+              "properties": {
+                "customSubDomainName": "aif-pruitthealth-demo-dev",
+                "allowProjectManagement": true,
+                "publicNetworkAccess": "Enabled",
+                "disableLocalAuth": true
+              }
+            },
+            {
+              "comments": "Content filter. It blocks only high severity, because survey citations describe neglect and injuries.",
+              "type": "Microsoft.CognitiveServices/accounts/raiPolicies",
+              "apiVersion": "2025-06-01",
+              "name": "aif-pruitthealth-demo-dev/survey-text",
+              "dependsOn": ["[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]"],
+              "properties": {
+                "basePolicyName": "Microsoft.Default",
+                "mode": "Blocking",
+                "contentFilters": [
+                  { "name": "Hate", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Prompt" },
+                  { "name": "Hate", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Completion" },
+                  { "name": "Sexual", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Prompt" },
+                  { "name": "Sexual", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Completion" },
+                  { "name": "Violence", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Prompt" },
+                  { "name": "Violence", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Completion" },
+                  { "name": "Selfharm", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Prompt" },
+                  { "name": "Selfharm", "enabled": true, "blocking": true, "severityThreshold": "High", "source": "Completion" },
+                  { "name": "Jailbreak", "enabled": true, "blocking": true, "source": "Prompt" }
+                ]
+              }
+            },
+            {
+              "comments": "The model. It waits for the content filter, because parallel changes under one Foundry resource may be refused.",
+              "type": "Microsoft.CognitiveServices/accounts/deployments",
+              "apiVersion": "2025-06-01",
+              "name": "[format('aif-pruitthealth-demo-dev/{0}', parameters('modelName'))]",
+              "sku": { "name": "DataZoneStandard", "capacity": "[parameters('modelCapacity')]" },
+              "dependsOn": [
+                "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.CognitiveServices/accounts/raiPolicies', 'aif-pruitthealth-demo-dev', 'survey-text')]"
+              ],
+              "properties": {
+                "model": { "format": "OpenAI", "name": "[parameters('modelName')]", "version": "[parameters('modelVersion')]" },
+                "raiPolicyName": "survey-text",
+                "versionUpgradeOption": "OnceCurrentVersionExpired"
+              }
+            },
+            {
+              "comments": "Foundry project. It waits for the model for the same reason.",
+              "type": "Microsoft.CognitiveServices/accounts/projects",
+              "apiVersion": "2025-06-01",
+              "name": "aif-pruitthealth-demo-dev/pruitthealth",
+              "location": "[parameters('location')]",
+              "identity": { "type": "SystemAssigned" },
+              "dependsOn": [
+                "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.CognitiveServices/accounts/deployments', 'aif-pruitthealth-demo-dev', parameters('modelName'))]"
+              ],
+              "properties": {}
+            },
+            {
+              "comments": "Azure AI Gateway, the proxy for all model calls. Without sku it gets the default, Standard.",
+              "type": "Microsoft.ApiManagement/aigateways",
+              "apiVersion": "2026-11-01",
+              "name": "aigw-pruitthealth-dev",
+              "location": "[parameters('location')]",
+              "tags": "[parameters('tags')]",
+              "identity": { "type": "SystemAssigned" },
+              "properties": {}
+            },
+            {
+              "comments": "The gateway may use Foundry (role Foundry User).",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]",
+              "name": "[guid(resourceGroup().id, 'gw-foundry')]",
+              "dependsOn": [
+                "[resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev')]",
+                "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]"
+              ],
+              "properties": {
+                "principalType": "ServicePrincipal",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '53ca6127-db72-4b80-b1b0-d745d6d5456d')]",
+                "principalId": "[reference(resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev'), '2026-11-01', 'full').identity.principalId]"
+              }
+            },
+            {
+              "comments": "Connects the gateway to Foundry with the identity of the gateway.",
+              "type": "Microsoft.ApiManagement/aigateways/workspaces/modelProviders",
+              "apiVersion": "2026-11-01",
+              "name": "aigw-pruitthealth-dev/default/foundry",
+              "dependsOn": [
+                "[resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev')]",
+                "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]",
+                "[extensionResourceId(resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev'), 'Microsoft.Authorization/roleAssignments', guid(resourceGroup().id, 'gw-foundry'))]"
+              ],
+              "properties": {
+                "modelProviderType": "Foundry",
+                "displayName": "Foundry models",
+                "foundry": {
+                  "endpoint": { "url": "https://aif-pruitthealth-demo-dev.cognitiveservices.azure.com/" },
+                  "resourceIds": ["[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]"]
+                },
+                "authentication": {
+                  "managedIdentity": { "resource": "https://cognitiveservices.azure.com/" }
+                }
+              }
+            },
+            {
+              "comments": "Registers the model deployment in the gateway.",
+              "type": "Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models",
+              "apiVersion": "2026-11-01",
+              "name": "[format('aigw-pruitthealth-dev/default/foundry/{0}', variables('gatewayModelName'))]",
+              "dependsOn": [
+                "[resourceId('Microsoft.ApiManagement/aigateways/workspaces/modelProviders', 'aigw-pruitthealth-dev', 'default', 'foundry')]",
+                "[resourceId('Microsoft.CognitiveServices/accounts/deployments', 'aif-pruitthealth-demo-dev', parameters('modelName'))]"
+              ],
+              "properties": {
+                "displayName": "[parameters('modelName')]",
+                "supportedEndpoints": ["/openai/v1/responses", "/openai/v1/chat/completions"],
+                "deployment": {
+                  "resourceId": "[resourceId('Microsoft.CognitiveServices/accounts/deployments', 'aif-pruitthealth-demo-dev', parameters('modelName'))]",
+                  "modelName": "[parameters('modelName')]",
+                  "modelVersion": "[parameters('modelVersion')]"
+                }
+              }
+            },
+            {
+              "comments": "The name that the app sends as model. An empty counterKey means that all callers share one counter. A stable id keeps the money counted so far when a limit changes.",
+              "type": "Microsoft.ApiManagement/aigateways/workspaces/aliases",
+              "apiVersion": "2026-11-01",
+              "name": "[format('aigw-pruitthealth-dev/default/{0}', variables('gatewayModelName'))]",
+              "dependsOn": [
+                "[resourceId('Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models', 'aigw-pruitthealth-dev', 'default', 'foundry', variables('gatewayModelName'))]"
+              ],
+              "properties": {
+                "aliasName": "[parameters('modelName')]",
+                "backendModels": [
+                  {
+                    "resourceId": "[resourceId('Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models', 'aigw-pruitthealth-dev', 'default', 'foundry', variables('gatewayModelName'))]"
+                  }
+                ],
+                "policies": [
+                  {
+                    "type": "costLimit",
+                    "id": "[guid(resourceGroup().id, 'gpt-day')]",
+                    "amount": "[json(parameters('dayCostLimitUsd'))]",
+                    "period": "day",
+                    "counterKey": []
+                  },
+                  {
+                    "type": "costLimit",
+                    "id": "[guid(resourceGroup().id, 'gpt-month')]",
+                    "amount": "[json(parameters('monthCostLimitUsd'))]",
+                    "period": "month",
+                    "counterKey": []
+                  }
+                ]
+              }
+            },
+            {
+              "comments": "App Service plan, Linux B1, one instance.",
+              "type": "Microsoft.Web/serverfarms",
+              "apiVersion": "2024-04-01",
+              "name": "asp-pruitthealth-demo-dev",
+              "location": "[parameters('webLocation')]",
+              "tags": "[parameters('tags')]",
+              "kind": "linux",
+              "sku": { "name": "B1", "tier": "Basic", "capacity": 1 },
+              "properties": { "reserved": true }
+            },
+            {
+              "comments": "The web app: web pages, web chat and the Teams endpoint.",
+              "type": "Microsoft.Web/sites",
+              "apiVersion": "2024-04-01",
+              "name": "app-pruitthealth-demo-dev",
+              "location": "[parameters('webLocation')]",
+              "tags": "[parameters('tags')]",
+              "kind": "app,linux",
+              "identity": {
+                "type": "UserAssigned",
+                "userAssignedIdentities": { "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app')]": {} }
+              },
+              "dependsOn": [
+                "[resourceId('Microsoft.Web/serverfarms', 'asp-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app')]"
+              ],
+              "properties": {
+                "serverFarmId": "[resourceId('Microsoft.Web/serverfarms', 'asp-pruitthealth-demo-dev')]",
+                "httpsOnly": true,
+                "clientAffinityEnabled": false,
+                "siteConfig": {
+                  "linuxFxVersion": "NODE|24-lts",
+                  "alwaysOn": true,
+                  "http20Enabled": true,
+                  "minTlsVersion": "1.2",
+                  "ftpsState": "Disabled",
+                  "healthCheckPath": "/api/health",
+                  "appCommandLine": "exec node server.js"
+                }
+              }
+            },
+            {
+              "comments": "No deployment with user name and password.",
+              "type": "Microsoft.Web/sites/basicPublishingCredentialsPolicies",
+              "apiVersion": "2024-04-01",
+              "name": "app-pruitthealth-demo-dev/scm",
+              "dependsOn": ["[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]"],
+              "properties": { "allow": false }
+            },
+            {
+              "comments": "No FTP with user name and password. Changes of the web app run one after another.",
+              "type": "Microsoft.Web/sites/basicPublishingCredentialsPolicies",
+              "apiVersion": "2024-04-01",
+              "name": "app-pruitthealth-demo-dev/ftp",
+              "dependsOn": [
+                "[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.Web/sites/basicPublishingCredentialsPolicies', 'app-pruitthealth-demo-dev', 'scm')]"
+              ],
+              "properties": { "allow": false }
+            },
+            {
+              "comments": "Sends the console and platform logs of the web app to Log Analytics.",
+              "type": "Microsoft.Insights/diagnosticSettings",
+              "apiVersion": "2021-05-01-preview",
+              "scope": "[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]",
+              "name": "to-log-analytics",
+              "dependsOn": [
+                "[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.OperationalInsights/workspaces', 'log-pruitthealth-demo-dev')]"
+              ],
+              "properties": {
+                "workspaceId": "[resourceId('Microsoft.OperationalInsights/workspaces', 'log-pruitthealth-demo-dev')]",
+                "logs": [
+                  { "category": "AppServiceConsoleLogs", "enabled": true },
+                  { "category": "AppServicePlatformLogs", "enabled": true }
+                ]
+              }
+            },
+            {
+              "comments": "The app may call models through the gateway (role AI Gateway Models User).",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.ApiManagement/aigateways/workspaces', 'aigw-pruitthealth-dev', 'default')]",
+              "name": "[guid(resourceGroup().id, 'app-gateway')]",
+              "dependsOn": [
+                "[resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev')]",
+                "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app')]"
+              ],
+              "properties": {
+                "principalType": "ServicePrincipal",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'a6b68e3d-a1f0-4c60-8678-237c050cf4ea')]",
+                "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app'), '2023-01-31').principalId]"
+              }
+            },
+            {
+              "comments": "The app may read and write the chat storage (role Storage Blob Data Contributor).",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.Storage/storageAccounts/blobServices/containers', 'stpruitthealthdemodev', 'default', 'agent-memory')]",
+              "name": "[guid(resourceGroup().id, 'app-blob')]",
+              "dependsOn": [
+                "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app')]",
+                "[resourceId('Microsoft.Storage/storageAccounts/blobServices/containers', 'stpruitthealthdemodev', 'default', 'agent-memory')]"
+              ],
+              "properties": {
+                "principalType": "ServicePrincipal",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')]",
+                "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app'), '2023-01-31').principalId]"
+              }
+            },
+            {
+              "comments": "GitHub may deploy to this one web app only (role Website Contributor).",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]",
+              "name": "[guid(resourceGroup().id, 'deploy')]",
+              "dependsOn": [
+                "[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-deploy')]"
+              ],
+              "properties": {
+                "principalType": "ServicePrincipal",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'de139f84-1756-47ae-9be6-808fbbe84772')]",
+                "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-deploy'), '2023-01-31').principalId]"
+              }
+            },
+            {
+              "comments": "The person who runs the template may call the gateway for tests (role AI Gateway Models User).",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.ApiManagement/aigateways/workspaces', 'aigw-pruitthealth-dev', 'default')]",
+              "name": "[guid(resourceGroup().id, 'me-gateway')]",
+              "dependsOn": ["[resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev')]"],
+              "properties": {
+                "principalType": "User",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'a6b68e3d-a1f0-4c60-8678-237c050cf4ea')]",
+                "principalId": "[parameters('userObjectId')]"
+              }
+            },
+            {
+              "comments": "The person who runs the template may call Foundry for tests (role Foundry User).",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]",
+              "name": "[guid(resourceGroup().id, 'me-ai')]",
+              "dependsOn": ["[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]"],
+              "properties": {
+                "principalType": "User",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '53ca6127-db72-4b80-b1b0-d745d6d5456d')]",
+                "principalId": "[parameters('userObjectId')]"
+              }
+            },
+            {
+              "comments": "The person who runs the template may read the chat storage (role Storage Blob Data Reader).",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.Storage/storageAccounts/blobServices/containers', 'stpruitthealthdemodev', 'default', 'agent-memory')]",
+              "name": "[guid(resourceGroup().id, 'me-blob')]",
+              "dependsOn": ["[resourceId('Microsoft.Storage/storageAccounts/blobServices/containers', 'stpruitthealthdemodev', 'default', 'agent-memory')]"],
+              "properties": {
+                "principalType": "User",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1')]",
+                "principalId": "[parameters('userObjectId')]"
+              }
+            },
+            {
+              "comments": "Switched off. Only with directFoundry=true the app may call Foundry without the gateway (role Foundry User).",
+              "condition": "[parameters('directFoundry')]",
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]",
+              "name": "[guid(resourceGroup().id, 'app-foundry')]",
+              "dependsOn": [
+                "[resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app')]"
+              ],
+              "properties": {
+                "principalType": "ServicePrincipal",
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '53ca6127-db72-4b80-b1b0-d745d6d5456d')]",
+                "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app'), '2023-01-31').principalId]"
+              }
+            },
+            {
+              "comments": "All app settings. Each run replaces the complete list, so settings that somebody added by hand are lost. They come after the roles, because writing them restarts the app.",
+              "type": "Microsoft.Web/sites/config",
+              "apiVersion": "2024-04-01",
+              "name": "app-pruitthealth-demo-dev/appsettings",
+              "dependsOn": [
+                "[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.Web/sites/basicPublishingCredentialsPolicies', 'app-pruitthealth-demo-dev', 'scm')]",
+                "[resourceId('Microsoft.Web/sites/basicPublishingCredentialsPolicies', 'app-pruitthealth-demo-dev', 'ftp')]",
+                "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app')]",
+                "[resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev')]",
+                "[extensionResourceId(resourceId('Microsoft.ApiManagement/aigateways/workspaces', 'aigw-pruitthealth-dev', 'default'), 'Microsoft.Authorization/roleAssignments', guid(resourceGroup().id, 'app-gateway'))]",
+                "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts/blobServices/containers', 'stpruitthealthdemodev', 'default', 'agent-memory'), 'Microsoft.Authorization/roleAssignments', guid(resourceGroup().id, 'app-blob'))]",
+                "[extensionResourceId(resourceId('Microsoft.CognitiveServices/accounts', 'aif-pruitthealth-demo-dev'), 'Microsoft.Authorization/roleAssignments', guid(resourceGroup().id, 'app-foundry'))]"
+              ],
+              "properties": {
+                "AI_BASE_URL": "[if(parameters('directFoundry'), 'https://aif-pruitthealth-demo-dev.openai.azure.com/openai', format('https://{0}/default/models/openai/v1', reference(resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev'), '2026-11-01').frontend.defaultHostname))]",
+                "AI_TOKEN_SCOPE": "[if(parameters('directFoundry'), 'https://ai.azure.com/.default', 'https://ai.gateway.azure.com/.default')]",
+                "AI_DEPLOYMENT": "[parameters('modelName')]",
+                "AI_MAX_OUTPUT_TOKENS": "[string(parameters('maxOutputTokens'))]",
+                "AI_REASONING_EFFORT": "[parameters('reasoningEffort')]",
+                "MODEL_CALLS_PER_DAY": "[string(parameters('modelCallsPerDay'))]",
+                "AZURE_CLIENT_ID": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app'), '2023-01-31').clientId]",
+                "AZURE_STORAGE_ACCOUNT_URL": "https://stpruitthealthdemodev.blob.core.windows.net",
+                "AZURE_STORAGE_CONTAINER": "agent-memory",
+                "MEMORY_PATH_SALT": "[guid(resourceGroup().id, 'memory-path-salt')]",
+                "BOT_CLIENT_ID": "[parameters('botAppId')]",
+                "BOT_TENANT_ID": "[tenant().tenantId]",
+                "HOSTNAME": "0.0.0.0",
+                "WEBSITES_CONTAINER_STOP_TIME_LIMIT": "120",
+                "SCM_DO_BUILD_DURING_DEPLOYMENT": "false"
+              }
+            },
+            {
+              "comments": "Azure Bot, free tier. It sends Teams messages to the web app.",
+              "type": "Microsoft.BotService/botServices",
+              "apiVersion": "2022-09-15",
+              "name": "bot-pruitthealth-agent-dev",
+              "location": "global",
+              "tags": "[parameters('tags')]",
+              "kind": "azurebot",
+              "sku": { "name": "F0" },
+              "dependsOn": ["[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]"],
+              "properties": {
+                "displayName": "PruittHealth Agent (dev)",
+                "endpoint": "[format('https://{0}/api/messages', reference(resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev'), '2024-04-01').defaultHostName)]",
+                "msaAppId": "[parameters('botAppId')]",
+                "msaAppType": "SingleTenant",
+                "msaAppTenantId": "[tenant().tenantId]",
+                "disableLocalAuth": true
+              }
+            },
+            {
+              "comments": "Teams channel of the bot.",
+              "type": "Microsoft.BotService/botServices/channels",
+              "apiVersion": "2022-09-15",
+              "name": "bot-pruitthealth-agent-dev/MsTeamsChannel",
+              "location": "global",
+              "dependsOn": ["[resourceId('Microsoft.BotService/botServices', 'bot-pruitthealth-agent-dev')]"],
+              "properties": {
+                "channelName": "MsTeamsChannel",
+                "properties": { "isEnabled": true }
+              }
+            },
+            {
+              "comments": "Sends an e-mail at 80 and at 100 dollars a month. It does not stop spending. Set deployBudget to false when the budget exists.",
+              "condition": "[parameters('deployBudget')]",
+              "type": "Microsoft.Consumption/budgets",
+              "apiVersion": "2023-11-01",
+              "name": "budget-pruitthealth-demo-dev",
+              "properties": {
+                "category": "Cost",
+                "amount": 100,
+                "timeGrain": "Monthly",
+                "timePeriod": { "startDate": "[format('{0}T00:00:00Z', parameters('budgetStartDate'))]" },
+                "notifications": {
+                  "actual80": {
+                    "enabled": true,
+                    "operator": "GreaterThanOrEqualTo",
+                    "threshold": 80,
+                    "thresholdType": "Actual",
+                    "contactEmails": ["[parameters('alertEmail')]"]
+                  },
+                  "actual100": {
+                    "enabled": true,
+                    "operator": "GreaterThanOrEqualTo",
+                    "threshold": 100,
+                    "thresholdType": "Actual",
+                    "contactEmails": ["[parameters('alertEmail')]"]
+                  }
+                }
+              }
+            }
+          ],
+          "outputs": {
+            "webAppName": {
+              "type": "string",
+              "value": "app-pruitthealth-demo-dev"
+            },
+            "webAppUrl": {
+              "type": "string",
+              "value": "[format('https://{0}', reference(resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev'), '2024-04-01').defaultHostName)]"
+            },
+            "gatewayHost": {
+              "type": "string",
+              "value": "[reference(resourceId('Microsoft.ApiManagement/aigateways', 'aigw-pruitthealth-dev'), '2026-11-01').frontend.defaultHostname]"
+            },
+            "appIdentityPrincipalId": {
+              "type": "string",
+              "value": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-app'), '2023-01-31').principalId]"
+            },
+            "deployIdentityClientId": {
+              "type": "string",
+              "value": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-pruitthealth-demo-deploy'), '2023-01-31').clientId]"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "webAppName": {
+      "type": "string",
+      "value": "[reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, 'rg-pruitthealth-demo-dev'), 'Microsoft.Resources/deployments', 'hosting'), '2022-09-01').outputs.webAppName.value]"
+    },
+    "webAppUrl": {
+      "type": "string",
+      "value": "[reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, 'rg-pruitthealth-demo-dev'), 'Microsoft.Resources/deployments', 'hosting'), '2022-09-01').outputs.webAppUrl.value]"
+    },
+    "gatewayHost": {
+      "type": "string",
+      "value": "[reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, 'rg-pruitthealth-demo-dev'), 'Microsoft.Resources/deployments', 'hosting'), '2022-09-01').outputs.gatewayHost.value]"
+    },
+    "appIdentityPrincipalId": {
+      "type": "string",
+      "value": "[reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, 'rg-pruitthealth-demo-dev'), 'Microsoft.Resources/deployments', 'hosting'), '2022-09-01').outputs.appIdentityPrincipalId.value]"
+    },
+    "deployIdentityClientId": {
+      "type": "string",
+      "value": "[reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, 'rg-pruitthealth-demo-dev'), 'Microsoft.Resources/deployments', 'hosting'), '2022-09-01').outputs.deployIdentityClientId.value]"
+    }
+  }
+}
