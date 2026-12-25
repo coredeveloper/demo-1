@@ -54,6 +54,11 @@ export function cleanMessages(raw: unknown): UIMessage[] {
     .slice(-MAX_MESSAGES);
 }
 
+/** What the chat window sends. */
+export function chatRequest({ body, messages }: { body?: object; messages: UIMessage[] }): { body: object } {
+  return { body: { ...body, messages } };
+}
+
 /* ── answer to the browser ─────────────────────────────────────────── */
 
 /** When the connection to the model breaks, the SDK breaks its own stream and sends no error part. */

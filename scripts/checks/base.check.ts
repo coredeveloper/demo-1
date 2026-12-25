@@ -44,10 +44,25 @@ check("a forged first X-Forwarded-For entry is ignored", () => {
 check("IPv4 with a port loses the port", () => {
   assert.equal(ipFrom("203.0.113.7:443"), "203.0.113.7");
 });
-check("IPv6 works in brackets and without", () => {
-  assert.equal(ipFrom("[2001:db8::1]:51234"), "2001:db8::1");
-  assert.equal(ipFrom("[2001:db8::1]"), "2001:db8::1");
-  assert.equal(ipFrom("2001:db8::1"), "2001:db8::1");
+check("all addresses of one /64 network are one caller, in every spelling", () => {
+  const spellings = [
+    "2001:db8:1:2::1",
+    "[2001:db8:1:2::1]",
+    "[2001:db8:1:2::1]:51234",
+    "2001:DB8:1:2:ffff:ffff:ffff:ffff",
+    "2001:0db8:0001:0002:0000:0000:0000:0001",
+  ];
+  for (const address of spellings) assert.equal(ipFrom(address), "2001:db8:1:2::/64", `for ${address}`);
+  assert.equal(ipFrom("2001:db8:1:3::1"), "2001:db8:1:3::/64", "the next network");
+  assert.equal(ipFrom("2001:db8::1"), "2001:db8::/64");
+  assert.equal(ipFrom("1:0:0:4:5:6:7:8"), "1:0:0:4::/64");
+  assert.equal(ipFrom("fe80::1%eth0"), "fe80::/64");
+  assert.equal(ipFrom("::1"), "::/64");
+});
+check("an IPv4 address written as IPv6 counts as the IPv4 address", () => {
+  for (const address of ["::ffff:203.0.113.7", "[::ffff:203.0.113.7]:443", "::FFFF:cb00:7107", "0:0:0:0:0:ffff:cb00:7107"]) {
+    assert.equal(ipFrom(address), "203.0.113.7", `for ${address}`);
+  }
 });
 check("a missing or invalid address is unknown", () => {
   const invalid = ["", "garbage", "999.1.1.1", "203.0.113.7:port", "[garbage]:443", "203.0.113.7, "];

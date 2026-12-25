@@ -1,7 +1,7 @@
 /*
- * Checks for the public web endpoints /api/agent and /api/pair and for the
- * chat window. The real routes run with a scripted model and a fake memory, so
- * nothing leaves the machine. Run with:
+ * Checks for the public web endpoints /api/agent, /api/pair and /api/poc-draft
+ * and for the chat window. The real routes run with a scripted model and a fake
+ * memory, so nothing leaves the machine. Run with:
  *   pnpm exec tsx scripts/checks/web.check.ts
  * Exits 1 when a check fails.
  */
@@ -22,6 +22,7 @@ import {
 import { MockLanguageModelV4 } from "ai/test";
 import { z } from "zod";
 import {
+  chatRequest,
   cleanMessages,
   isWebId,
   isWebThreadKey,
@@ -116,6 +117,7 @@ loader._load = (request, ...rest) => fakes[request] ?? realLoad.call(loader, req
 const load = createRequire(resolve("scripts/checks/web.check.ts"));
 const agentRoute: typeof import("../../src/app/api/agent/route") = load("../../src/app/api/agent/route");
 const pairRoute: typeof import("../../src/app/api/pair/route") = load("../../src/app/api/pair/route");
+const pocRoute: typeof import("../../src/app/api/poc-draft/route") = load("../../src/app/api/poc-draft/route");
 const { userTag }: typeof import("../../src/lib/client-ip") = load("../../src/lib/client-ip");
 
 /* ── model scripts ─────────────────────────────────────────────────── */
@@ -155,7 +157,7 @@ const goodAnswer: Script = async function* () {
 /* ── requests ──────────────────────────────────────────────────────── */
 
 let addresses = 0;
-const freshAddress = () => `2001:db8::${(++addresses).toString(16)}`;
+const freshAddress = () => `2001:db8:0:${(++addresses).toString(16)}::1`;
 
 const request = (path: string, body: string, address = freshAddress(), signal?: AbortSignal) =>
   new Request(`https://demo.example${path}`, {
@@ -400,12 +402,37 @@ async function checkAnswers() {
     assert.doesNotMatch(JSON.stringify(answer.parts), /secret-detail/);
   });
 
-  await check("an empty answer is not stored", async () => {
-    await ask(async function* () {
-      yield finish("stop");
+  const nothing: Script = async function* () {
+    yield finish("stop");
+  };
+  const withoutText: [name: string, steps: Script[]][] = [
+    ["nothing", [nothing]],
+    [
+      "only spaces",
+      [
+        async function* () {
+          yield* says(" ", "\n");
+          yield finish("stop");
+        },
+      ],
+    ],
+    [
+      "only a tool call",
+      [
+        async function* () {
+          yield { type: "tool-call", toolCallId: "t1", toolName: "broken_tool", input: "{}" };
+          yield finish("tool-calls");
+        },
+        nothing,
+      ],
+    ],
+  ];
+  for (const [name, steps] of withoutText) {
+    await check(`an answer with ${name} gives one sentence, nothing stored`, async () => {
+      assertOneSentence(await ask(steps), /try again/);
+      assert.deepEqual(saved, []);
     });
-    assert.deepEqual(saved, []);
-  });
+  }
 
   const costLimit = new APICallError({
     message: "Forbidden",
@@ -567,10 +594,16 @@ async function checkAnswers() {
 
 async function checkWindow() {
   /** The state of the real browser client after one question. */
-  const askInBrowser = async (respond: (req: Request) => Promise<Response>) => {
+  const askInBrowser = async (
+    respond: (req: Request) => Promise<Response>,
+    earlier: UIMessage[] = [],
+  ) => {
     const chat = new Chat<UIMessage>({
+      messages: earlier,
       transport: new DefaultChatTransport({
         api: "https://demo.example/api/agent",
+        body: { threadKey: KEY },
+        prepareSendMessagesRequest: chatRequest,
         fetch: (url, init) => {
           const headers = new Headers(init?.headers);
           headers.set("x-forwarded-for", freshAddress());
@@ -582,6 +615,7 @@ async function checkWindow() {
     const last = chat.messages.at(-1);
     return {
       status: chat.status,
+      messages: chat.messages,
       error: chat.error?.message ?? "",
       errorName: chat.error?.name,
       text: last?.role === "assistant" ? last.parts.map((p) => (p.type === "text" ? p.text : "")).join("") : "",
@@ -598,6 +632,58 @@ async function checkWindow() {
     assert.equal(shown.text, "Half an ");
     assert.equal(shown.errorName, "Error");
     assert.match(shownError(shown.error), ONE_SENTENCE);
+  });
+
+  await check("the window shows one sentence for an answer without text", async () => {
+    prepare(async function* () {
+      yield finish("stop");
+    });
+    const shown = await askInBrowser(agentRoute.POST);
+    assert.deepEqual([shown.status, shown.errorName, shown.text], ["error", "Error", ""]);
+    assert.match(shownError(shown.error), ONE_SENTENCE);
+  });
+
+  await check("a long chat sends only the text of the last 20 messages, the window keeps everything", async () => {
+    const earlier = Array.from({ length: 15 }, (_, i): UIMessage[] => [
+      { id: `q-${i}`, role: "user", parts: [{ type: "text", text: `Question ${i}?` }] },
+      {
+        id: `a-${i}`,
+        role: "assistant",
+        parts: [
+          { type: "step-start" },
+          { type: "text", text: `Looking ${i}. ` },
+          {
+            type: "tool-broken_tool",
+            toolCallId: `t-${i}`,
+            state: "output-available",
+            input: {},
+            output: "z".repeat(100_000),
+          },
+          { type: "text", text: `Answer ${i}.` },
+        ],
+      },
+    ]).flat();
+    const texts = earlier.map((m) => m.parts.map((p) => (p.type === "text" ? p.text : "")).join(""));
+    stored = texts.slice(-20).map((text, i) => ({ role: i % 2 ? "assistant" : "user", text, surface: "web" }));
+    let body = "";
+    try {
+      prepare();
+      const shown = await askInBrowser(async (req) => {
+        body = await req.clone().text();
+        return agentRoute.POST(req);
+      }, earlier);
+      const sent = JSON.parse(body) as { threadKey?: string; messages: UIMessage[] };
+      assert.equal(sent.messages.length, 20, "messages in the request");
+      assert.ok(sent.messages.every((m) => m.parts.every((p) => p.type === "text")), "parts without text");
+      assert.ok(body.length < 5_000, `the request has ${body.length} characters`);
+      assert.equal(sent.threadKey, KEY);
+      // The browser has 19 of the 20 stored messages, so only one is added.
+      assert.deepEqual(modelInput().map((m) => m.content[0].text), [...texts.slice(-20), "Question?"]);
+      assert.deepEqual([shown.status, shown.text, shown.messages.length], ["ready", "Full answer.", 32]);
+      assert.deepEqual(shown.messages.slice(0, 30), earlier);
+    } finally {
+      stored = [];
+    }
   });
 
   await check("a refused request shows the text of the field error", async () => {
@@ -634,6 +720,87 @@ async function checkWindow() {
     assert.ok(!dock.includes("?webId="), "web ID in the address");
     assert.ok(dock.includes('"x-web-id"'), "header");
   });
+
+  await check("the window sends the short request and offers a new code to a linked browser", () => {
+    const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
+    assert.ok(dock.includes("prepareSendMessagesRequest: chatRequest"), "short request");
+    assert.ok(dock.includes("Pair with Teams again"), "button of a linked browser");
+  });
+}
+
+/** Sends a body in pieces of 1 KB and without content-length. `taken` tells how much was read. */
+function inPieces(body: string, pieceSize = 1024) {
+  const bytes = new TextEncoder().encode(body);
+  let taken = 0;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (taken >= bytes.length) return controller.close();
+        controller.enqueue(bytes.subarray(taken, taken + pieceSize));
+        taken += pieceSize;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, taken: () => taken };
+}
+
+const upload = (path: string, body: BodyInit, headers: Record<string, string> = {}) =>
+  new Request(`https://demo.example${path}`, {
+    method: "POST",
+    headers: { "x-forwarded-for": freshAddress(), ...headers },
+    body,
+    duplex: "half",
+  } as RequestInit);
+
+async function checkSizes() {
+  const question = { messages: [{ role: "user", content: "Question?" }] };
+  const routes: [path: string, post: (req: Request) => Promise<Response>, body: object, limitKb: number][] = [
+    ["/api/agent", agentRoute.POST, question, 1024],
+    ["/api/pair", pairRoute.POST, { webId: WEB_ID }, 16],
+    ["/api/poc-draft", pocRoute.POST, { ftag: "F0880" }, 16],
+  ];
+  for (const [path, route, good, limitKb] of routes) {
+    const limit = limitKb * 1024;
+    const padded = (size: number) => JSON.stringify(good).padEnd(size);
+    const send = async (body: BodyInit, headers?: Record<string, string>) => {
+      prepare();
+      const req = upload(path, body, headers);
+      const res = await route(req);
+      return { status: res.status, text: await res.text(), bodyRead: req.bodyUsed };
+    };
+
+    await check(`${path} accepts a body of exactly ${limitKb} KB`, async () => {
+      const whole = await send(padded(limit), { "content-length": String(limit) });
+      assert.equal(whole.status, 200, "with content-length");
+      assert.equal((await send(inPieces(padded(limit)).stream)).status, 200, "in pieces");
+    });
+
+    await check(`${path} refuses a longer body with 413 and stops reading`, async () => {
+      const whole = await send(padded(limit + 1), { "content-length": String(limit + 1) });
+      assert.deepEqual([whole.status, whole.bodyRead], [413, false], "with content-length");
+      assert.match(JSON.parse(whole.text).error, ONE_SENTENCE);
+      assert.equal((await send(inPieces(padded(limit + 1)).stream)).status, 413, "one byte more, in pieces");
+      const long = inPieces(padded(4 * limit));
+      assert.equal((await send(long.stream)).status, 413, "four times the limit, in pieces");
+      assert.ok(long.taken() <= limit + 1024, `${long.taken()} bytes were read`);
+    });
+  }
+
+  await check("a body in pieces of one byte keeps its characters", async () => {
+    const content = "Größe – 測試 🙂?";
+    prepare();
+    const { stream } = inPieces(JSON.stringify({ messages: [{ role: "user", content }] }), 1);
+    await readParts(await agentRoute.POST(upload("/api/agent", stream)));
+    assert.equal(modelInput()[0].content[0].text, content);
+  });
+
+  await check("/api/poc-draft refuses a bad body with 400", async () => {
+    for (const body of ["", "{", "null", "5", "{}"]) {
+      const status = await pocRoute.POST(upload("/api/poc-draft", body)).then((r) => r.status, String);
+      assert.equal(status, 400, `for ${body}`);
+    }
+  });
 }
 
 async function checkLimits() {
@@ -644,6 +811,15 @@ async function checkLimits() {
     };
     for (let i = 1; i <= 30; i++) assert.equal((await send(i)).status, 400, `request ${i}`);
     assert.deepEqual(await send(31), { status: 429, bodyRead: false });
+  });
+
+  await check("all addresses of one IPv6 network share the limit", async () => {
+    const send = async (address: string) => (await agentRoute.POST(request("/api/agent", "", address))).status;
+    for (let i = 1; i <= 30; i++) {
+      assert.equal(await send(`2001:db8:ffff:1:${i}::${i}`), 400, `request ${i}`);
+    }
+    assert.equal(await send("2001:db8:ffff:1::ffff"), 429, "request 31");
+    assert.equal(await send("2001:db8:ffff:2::1"), 400, "another network");
   });
 
   await check("the agent gets a tag instead of the address", async () => {
@@ -688,6 +864,21 @@ async function checkPairing() {
     assert.equal((await pair(good, "203.0.113.8")).status, 429);
   });
 
+  await check("question 301 for the pairing state is refused, with its own count", async () => {
+    const state = (i: number) =>
+      pairRoute.GET(
+        new Request("https://demo.example/api/pair", {
+          headers: { "x-web-id": WEB_ID, "x-forwarded-for": `198.51.100.${i % 200}, 203.0.113.10` },
+        }),
+      );
+    for (let i = 1; i <= 300; i++) assert.equal((await state(i)).status, 200, `request ${i}`);
+    const refused = await state(301);
+    assert.equal(refused.status, 429);
+    assert.equal(typeof (await refused.json()).error, "string");
+    for (let i = 1; i <= 10; i++) assert.equal((await pair(good, "203.0.113.10")).status, 200, `code ${i}`);
+    assert.equal((await pair(good, "203.0.113.10")).status, 429, "code 11");
+  });
+
   await check("the pairing state needs the header x-web-id", async () => {
     const state = (webId?: string, query = "") =>
       pairRoute.GET(
@@ -707,6 +898,7 @@ async function main() {
   await checkInput();
   await checkAnswers();
   await checkWindow();
+  await checkSizes();
   await checkLimits();
   await checkPairing();
   console.log(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) failed.`);

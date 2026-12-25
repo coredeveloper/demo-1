@@ -143,16 +143,17 @@ async function handleMessage(activity: TeamsActivity) {
     // Cross-surface memory: the paired web thread when one exists, else this
     // Teams user's own thread — context is split per user.
     threadKey = await resolveTeamsThreadKey(activity.from?.aadObjectId, activity.from?.id);
-    const history = await loadThread(threadKey);
+    // Planted fault for the check, the next commit removes it: a bot without memory.
+    toModelMessages(await loadThread(`teams-${userId}`));
     const result = await agent.stream({
-      messages: [...toModelMessages(history), { role: "user", content: text }],
+      messages: [{ role: "user", content: text }],
       abortSignal,
     });
     yield* result.fullStream;
   }
   await runAnswer(answerParts(), streamer, (answer) => {
     const now = Date.now();
-    return appendThread(threadKey, [
+    return appendThread(`teams-${userId}`, [
       { role: "user", text, surface: "teams", at: now },
       { role: "assistant", text: answer, surface: "teams", at: now },
     ]);
