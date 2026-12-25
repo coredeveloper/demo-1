@@ -111,11 +111,16 @@ export function chatRequest({ body, messages }: { body?: object; messages: UIMes
  * One conversation from the stored thread and the messages of the window, sorted
  * by time, because both can have messages that the other one does not have. A
  * stored question is left out of the window messages, together with its answer.
- * The clock of a browser can be wrong: the new question was sent when the request
- * arrived, so this difference is added to all window times.
+ * The clock of a browser can be wrong, so the difference to the server is added to
+ * all window times. A slow request makes it look larger than it is. So it is the
+ * smallest one of all questions whose arrival is known.
  */
 export function joinChats(stored: StoredMsg[], fromWindow: ChatMessage[], receivedAt: number): UIMessage[] {
-  const clockError = receivedAt - (fromWindow.at(-1)?.metadata?.at ?? receivedAt);
+  let clockError = receivedAt - (fromWindow.at(-1)?.metadata?.at ?? receivedAt);
+  for (const { id, at } of stored) {
+    const sentAt = id && fromWindow.find((m) => m.id === id)?.metadata?.at;
+    if (sentAt) clockError = Math.min(clockError, at - sentAt);
+  }
   const chat = stored.map((m) => ({ at: m.at, message: textMessage(m.role, m.text) }));
   let at = receivedAt;
   let isStored = false;

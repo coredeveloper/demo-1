@@ -318,7 +318,8 @@ export async function savePairing(
       return newLink;
     }));
   if (!hasLink) {
-    if (hasLabel) await removeLabel(newLink, earlierLabel);
+    // Also when the label counts as not written: only the answer can be lost.
+    await removeLabel(newLink, earlierLabel);
     throw new Error("the pairing was not stored");
   }
   if (earlierLink) await removeLabel(earlierLink);
@@ -336,9 +337,10 @@ async function removeLabel(link: TeamsMapping, earlier: WebPairInfo | null = nul
   else await deleteJson(path, label.etag);
 }
 
-/** What the dock shows once its browser id has been paired from Teams. */
+/** What the dock shows once its browser id has been paired from Teams. Throws when the read failed. */
 export async function getPairInfoForWeb(webId: string): Promise<WebPairInfo | null> {
   const info = await readJson<WebPairInfo>(hashed("rmap", webId));
+  if (info.state === "failed") throw new Error("the pairing was not read");
   return info.state === "ok" ? info.value : null;
 }
 

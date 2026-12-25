@@ -87,7 +87,7 @@ export function Sidebar() {
         <div className="rounded-lg border border-dotted border-ph-gray-200 p-3">
           <div className="ph-eyebrow text-ph-gray-400 mb-1">Local prototype</div>
           <p className="text-xs leading-relaxed text-ph-gray-500">
-            Mock data only. No Azure. Ingestion, FHIR persistence, and POC drafting are
+            Mock data only. Ingestion, FHIR persistence, and POC drafting are
             simulated; production wiring lives in <code className="text-[11px]">scripts/</code>.
           </p>
         </div>

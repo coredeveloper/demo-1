@@ -403,7 +403,7 @@ export function RichText({ text }: { text: string }) {
     const open = rest.indexOf("```chart");
     if (open >= 0) {
       if (open > 0) out.push({ kind: "text", value: rest.slice(0, open) });
-      out.push({ kind: "text", value: "_▤ building chart…_" });
+      out.push({ kind: "text", value: "*▤ building chart…*" });
     } else if (rest) {
       out.push({ kind: "text", value: rest });
     }
@@ -439,7 +439,7 @@ function mdLite(raw: string): string {
     .replace(/\*\*([^*]+)\*\*/g, "<strong class='text-ph-primary'>$1</strong>")
     .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,;:!?]|$)/g, "$1<em>$2</em>")
     .replace(/`([^`]+)`/g, "<code class='rounded bg-ph-gray-100 px-1 text-[11px]'>$1</code>")
-    .replace(/^[-•] (.+)$/gm, "<span class='block pl-3'>• $1</span>")
+    .replace(/^[-•] (.+)\n?/gm, "<span class='block pl-3'>• $1</span>")
     .replace(/\n\n/g, "<br/><br/>")
     .replace(/\n/g, "<br/>");
 }

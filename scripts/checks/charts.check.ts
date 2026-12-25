@@ -11,7 +11,7 @@ import { Children, cloneElement, createElement, isValidElement, type ReactElemen
 import { renderToStaticMarkup } from "react-dom/server";
 import { ResponsiveContainer } from "recharts";
 import { RichText } from "../../src/components/financial/agent-dock";
-import { ChartBlock, type ChartSpec } from "../../src/components/financial/chart-block";
+import { ChartBlock, parseChartSpec, type ChartSpec } from "../../src/components/financial/chart-block";
 import data from "../../src/lib/financial-data.json";
 
 let failures = 0;
@@ -112,6 +112,12 @@ for (const type of ["bar", "horizontalBar"] as const) {
   check(`${type}: a name that is not a location keeps the company`, () => {
     const cut = type === "bar" ? "PruittHealth aver…" : "PruittHealth average";
     assert.deepEqual(shownNames(["PruittHealth", "PruittHealth average"]), ["PruittHealth", cut]);
+  });
+
+  check(`${type}: labels can be numbers, for example years`, () => {
+    const spec = parseChartSpec(`{"type":"${type}","labels":[2024,2025],"datasets":[{"data":[1,2]}]}`);
+    const { texts } = draw(spec!);
+    assert.ok(texts.includes("2024") && texts.includes("2025"), `the texts are ${texts}`);
   });
 }
 

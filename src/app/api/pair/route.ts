@@ -22,6 +22,12 @@ const MAX_CODES = 10;
 const MAX_STATE_REQUESTS = 300;
 const MAX_BODY_BYTES = 16 * 1024;
 
+const notAvailable = () =>
+  NextResponse.json(
+    { error: "Pairing is not available right now — try again in a few minutes." },
+    { status: 503 },
+  );
+
 export async function POST(req: Request) {
   if (rateLimited("pair", clientIp(req), MAX_CODES, WINDOW_MS)) {
     return NextResponse.json(
@@ -46,10 +52,7 @@ export async function POST(req: Request) {
     });
   } catch (error) {
     console.error("pair code was not stored:", error instanceof Error ? error.name : typeof error);
-    return NextResponse.json(
-      { error: "Pairing is not available right now — try again in a few minutes." },
-      { status: 503 },
-    );
+    return notAvailable();
   }
 }
 
@@ -65,10 +68,14 @@ export async function GET(req: Request) {
   if (!isWebId(webId)) {
     return NextResponse.json({ error: "GET with header x-web-id" }, { status: 400 });
   }
-  const info = await getPairInfoForWeb(webId);
-  return NextResponse.json(
-    info
-      ? { paired: true, teamsName: info.teamsName, pairedAt: info.pairedAt }
-      : { paired: false },
-  );
+  try {
+    const info = await getPairInfoForWeb(webId);
+    return NextResponse.json(
+      info
+        ? { paired: true, teamsName: info.teamsName, pairedAt: info.pairedAt }
+        : { paired: false },
+    );
+  } catch {
+    return notAvailable(); // the reason is in the log already
+  }
 }
