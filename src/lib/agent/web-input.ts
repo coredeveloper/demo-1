@@ -191,3 +191,33 @@ export function shownError(text: string): string {
   }
   return /^\s*([[{<]|$)/.test(text) ? userMessageFor(undefined) : text;
 }
+
+/* ── pairing row of the window ─────────────────────────────────────── */
+
+export type Pairing = {
+  /** Null: this browser is not linked. Missing: the server has not told yet. */
+  link?: { teamsName: string; pairedAt: number } | null;
+  code?: string;
+  error?: string;
+};
+
+/** What the row knows after an answer of GET /api/pair. */
+export function pairingAfter(
+  before: Pairing,
+  answer: { paired?: boolean; teamsName?: string; pairedAt?: number },
+): Pairing {
+  if (answer.paired === false) return { ...before, link: null };
+  if (!answer.paired) return before;
+  const link = { teamsName: answer.teamsName ?? "Teams", pairedAt: answer.pairedAt ?? 0 };
+  return { ...before, link, code: before.link ? before.code : undefined };
+}
+
+export async function requestPairCode(webId: string): Promise<Pick<Pairing, "code" | "error">> {
+  const res = await fetch("/api/pair", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ webId }),
+  });
+  const { code } = (await res.json()) as { code?: string };
+  return code ? { code } : {};
+}
