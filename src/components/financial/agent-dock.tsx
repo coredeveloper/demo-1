@@ -21,6 +21,7 @@ import { userMessageFor } from "@/lib/agent/errors";
 import {
   chatRequest,
   isWebId,
+  newQuestion,
   pairingAfter,
   requestPairCode,
   shownError,
@@ -116,7 +117,7 @@ function Dock({ webId }: { webId: string }) {
       if (question) {
         // Busy → prefill so nothing races the in-flight run; idle → send now.
         if (status === "submitted" || status === "streaming") setInput(question);
-        else void sendMessage({ text: question, metadata: { at: Date.now() } });
+        else void sendMessage(newQuestion(question));
       }
       setTimeout(() => inputRef.current?.focus(), 300);
     };
@@ -128,7 +129,7 @@ function Dock({ webId }: { webId: string }) {
   const ask = (text: string) => {
     const q = text.trim();
     if (!q || busy) return false;
-    void sendMessage({ text: q, metadata: { at: Date.now() } });
+    void sendMessage(newQuestion(q));
     return true;
   };
 

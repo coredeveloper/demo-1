@@ -94,8 +94,9 @@ function withoutBlocked(messages: UIMessage[]): UIMessage[] {
   return kept;
 }
 
+/** For sendMessage in the chat window. The time gives the question its place in joinChats. */
 export function newQuestion(text: string) {
-  return { text };
+  return { text, metadata: { at: Date.now() } };
 }
 
 /**
