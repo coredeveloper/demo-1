@@ -444,7 +444,8 @@ async function checkEndpoint(keys: Keys) {
 
   const agentUsers: (string | undefined)[] = [];
   let agentSignal: AbortSignal | undefined;
-  let agentStream: () => AsyncIterable<Part> = () => streamOf(text("Answer"), finish("stop"));
+  const fullAnswer = (): AsyncIterable<Part> => streamOf(text("Answer"), finish("stop"));
+  let agentStream = fullAnswer;
   let buildError: unknown = null;
   let agentMessages: unknown;
   fakeModule("../../src/lib/agent/agent", {
@@ -608,6 +609,7 @@ async function checkEndpoint(keys: Keys) {
   await check("a run that is stopped halfway gives one final message", async () => {
     agentStream = () => streamOf(text("Half"), part({ type: "abort" }));
     const { finals } = await send(message(QUESTION));
+    agentStream = fullAnswer;
     assert.deepEqual(finals, [`Half\n\n${TIMEOUT_TEXT}`]);
     assert.deepEqual(stored, []);
   });
