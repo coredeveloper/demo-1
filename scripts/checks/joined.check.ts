@@ -21,7 +21,7 @@ import { POST } from "../../src/app/api/agent/route";
 import { DailyLimitError } from "../../src/lib/agent/budget";
 import { userMessageFor } from "../../src/lib/agent/errors";
 import { appendThread, type StoredMsg } from "../../src/lib/agent/memory";
-import { chatRequest, cleanMessages, joinChats, textOf } from "../../src/lib/agent/web-input";
+import { chatRequest, cleanMessages, joinChats, newQuestion, textOf } from "../../src/lib/agent/web-input";
 
 const report = console.log.bind(console);
 console.log = console.error = () => {}; // the log lines of the app
@@ -245,9 +245,12 @@ const teams = (question: string): Step => ({ on: "Teams", question, ends: "compl
 async function play(steps: Step[]) {
   const thread = `web-${randomUUID()}`;
   let chat = openWindow(thread);
-  // The clock of this browser is 45 minutes slow.
-  const send = (question: string) =>
-    chat.sendMessage({ text: question, metadata: { at: Date.now() - 45 * 60_000 } });
+  const send = (text: string) => {
+    mock.timers.setTime(now - 45 * 60_000); // the clock of this browser is slow
+    const question = newQuestion(text);
+    mock.timers.setTime(now);
+    return chat.sendMessage(question);
+  };
 
   const happened: Message[] = [];
   for (const step of steps) {

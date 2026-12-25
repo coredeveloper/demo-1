@@ -94,6 +94,10 @@ function withoutBlocked(messages: UIMessage[]): UIMessage[] {
   return kept;
 }
 
+export function newQuestion(text: string) {
+  return { text };
+}
+
 /**
  * What the chat window sends: only what cleanMessages would keep on the server.
  * Tool results would make a long chat larger than the size limit of the route.

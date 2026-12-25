@@ -813,7 +813,8 @@ async function checkWindow() {
     const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
     const calls = dock.match(/sendMessage\(.*/g) ?? [];
     assert.equal(calls.length, 2, "places that send a question");
-    for (const call of calls) assert.match(call, /^sendMessage\(\{ text: \w+, metadata: \{ at: Date\.now\(\) \} \}\);$/);
+    // joined.check.ts tests what newQuestion does.
+    for (const call of calls) assert.match(call, /^sendMessage\(newQuestion\(\w+\)\);$/);
   });
 
   await check("a text that was not sent stays in the field", () => {
