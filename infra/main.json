@@ -10,23 +10,28 @@
     },
     "webLocation": {
       "type": "string",
-      "allowedValues": ["eastus2", "eastus"],
-      "metadata": { "description": "Region of the web app and its plan. eastus is the approved replacement if East US 2 refuses B1." }
+      "allowedValues": ["eastus2", "westus3"],
+      "metadata": { "description": "Region of the web app and its plan. westus3 only after the user said yes. See the quota check in README.md." }
     },
     "modelName": {
       "type": "string",
-      "allowedValues": ["gpt-5.6-terra", "gpt-5.4"],
+      "allowedValues": ["gpt-5.4", "gpt-5.6-terra"],
       "metadata": { "description": "Model. The deployment, the gateway alias and the app setting AI_DEPLOYMENT all use this name." }
     },
     "modelVersion": {
       "type": "string",
-      "allowedValues": ["2026-07-09", "2026-03-05"],
-      "metadata": { "description": "Version of the model: 2026-07-09 for gpt-5.6-terra, 2026-03-05 for gpt-5.4." }
+      "allowedValues": ["2026-03-05", "2026-07-09"],
+      "metadata": { "description": "Version of the model: 2026-03-05 for gpt-5.4, 2026-07-09 for gpt-5.6-terra." }
     },
     "modelCapacity": {
       "type": "int",
       "allowedValues": [100, 50, 30],
       "metadata": { "description": "Model capacity in units of 1,000 tokens a minute." }
+    },
+    "contentFilterName": {
+      "type": "string",
+      "allowedValues": ["Microsoft.DefaultV2", "survey-text"],
+      "metadata": { "description": "Content filter of the model. Microsoft.DefaultV2 is the default of Microsoft. survey-text blocks less, needs the user's yes and must already exist, so it is not possible in the first run." }
     },
     "directFoundry": {
       "type": "bool",
@@ -59,10 +64,10 @@
       "metadata": { "description": "Reasoning effort of the model." }
     },
     "botAppId": {
-      "type": "string",
+      "type": "securestring",
       "minLength": 36,
       "maxLength": 36,
-      "metadata": { "description": "App ID of the Entra app of the bot. Give it on the command line and never write it into a file." }
+      "metadata": { "description": "App ID of the Entra app of the bot. Give it on the command line and never write it into a file. securestring keeps it out of the deployment history." }
     },
     "deployBudget": {
       "type": "bool",
@@ -120,6 +125,7 @@
           "modelName": { "value": "[parameters('modelName')]" },
           "modelVersion": { "value": "[parameters('modelVersion')]" },
           "modelCapacity": { "value": "[parameters('modelCapacity')]" },
+          "contentFilterName": { "value": "[parameters('contentFilterName')]" },
           "directFoundry": { "value": "[parameters('directFoundry')]" },
           "dayCostLimitUsd": { "value": "[parameters('dayCostLimitUsd')]" },
           "monthCostLimitUsd": { "value": "[parameters('monthCostLimitUsd')]" },
@@ -142,23 +148,24 @@
             "modelName": { "type": "string" },
             "modelVersion": { "type": "string" },
             "modelCapacity": { "type": "int" },
+            "contentFilterName": { "type": "string" },
             "directFoundry": { "type": "bool" },
             "dayCostLimitUsd": { "type": "string" },
             "monthCostLimitUsd": { "type": "string" },
             "modelCallsPerDay": { "type": "int" },
             "maxOutputTokens": { "type": "int" },
             "reasoningEffort": { "type": "string" },
-            "botAppId": { "type": "string" },
+            "botAppId": { "type": "securestring" },
             "deployBudget": { "type": "bool" },
             "budgetStartDate": { "type": "string" },
             "alertEmail": { "type": "securestring" },
             "tags": { "type": "object" },
-            "userObjectId": { "type": "string" }
+            "userObjectId": { "type": "securestring" }
           },
           "variables": { "gatewayModelName": "[replace(parameters('modelName'), '.', '-')]" },
           "resources": [
             {
-              "comments": "Logs of the web app. At most 0.2 GB a day, kept for 30 days.",
+              "comments": "Logs of the web app. At most 0.2 GB a day, kept for 30 days. The shared keys of the workspace are switched off.",
               "type": "Microsoft.OperationalInsights/workspaces",
               "apiVersion": "2023-09-01",
               "name": "log-pruitthealth-demo-dev",
@@ -167,7 +174,8 @@
               "properties": {
                 "sku": { "name": "PerGB2018" },
                 "retentionInDays": 30,
-                "workspaceCapping": { "dailyQuotaGb": "[json('0.2')]" }
+                "workspaceCapping": { "dailyQuotaGb": "[json('0.2')]" },
+                "features": { "disableLocalAuth": true }
               }
             },
             {
@@ -302,7 +310,7 @@
               }
             },
             {
-              "comments": "Content filter. It blocks only high severity, because survey citations describe neglect and injuries.",
+              "comments": "Prepared content filter. No model uses it while contentFilterName is Microsoft.DefaultV2. severityThreshold High blocks only high severity, because survey citations describe neglect and injuries. The Foundry portal calls the same setting blocking level Low.",
               "type": "Microsoft.CognitiveServices/accounts/raiPolicies",
               "apiVersion": "2025-06-01",
               "name": "aif-pruitthealth-demo-dev/survey-text",
@@ -335,7 +343,7 @@
               ],
               "properties": {
                 "model": { "format": "OpenAI", "name": "[parameters('modelName')]", "version": "[parameters('modelVersion')]" },
-                "raiPolicyName": "survey-text",
+                "raiPolicyName": "[parameters('contentFilterName')]",
                 "versionUpgradeOption": "OnceCurrentVersionExpired"
               }
             },
@@ -488,6 +496,7 @@
                   "alwaysOn": true,
                   "http20Enabled": true,
                   "minTlsVersion": "1.2",
+                  "scmMinTlsVersion": "1.2",
                   "ftpsState": "Disabled",
                   "healthCheckPath": "/api/health",
                   "appCommandLine": "exec node server.js"
