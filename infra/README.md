@@ -34,12 +34,12 @@ A question goes from the web chat or the Teams bot to the web app, then to Azure
 5. Check the App Service quota for the plan B1 in the region of `webLocation`. First set the lines from "Commands" in your shell. This command prints only usage and limit of B1:
 
    ```bash
-   R=eastus2
+   R=westus3
    az rest --method get --url "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.Web/locations/$R/usages?api-version=2024-11-01" \
      --query "value[?name.value=='B1'].{usage:currentValue, limit:limit}" -o table 2>&1 | mask
    ```
 
-   Go on only if the limit is higher than the usage. The preview and `az deployment sub validate` do not check this. On 2026-12-25 the limit in East US 2 was 0. Request the new limit 1 for "B1 VMs" in the Azure portal under Quotas, App Service. If Azure refuses, `webLocation=westus3` is possible, but only after the user said yes.
+   Go on only if the limit is higher than the usage. The preview and `az deployment sub validate` do not check this. On 2026-12-26 the limit in West US 3 was 30 with 0 used, and the limit in East US 2 was 0. So the plan and the web app are in West US 3. The user approved this on 2026-12-26. Another region or a larger plan needs a new yes.
 
 ## Commands
 
@@ -93,7 +93,7 @@ az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --validation-l
 3. Set `deployBudget` to `false` in `main.parameters.json`, because the budget now exists. Commit it.
 4. Add the trust rule to the Entra app, so that the bot can sign in with the identity of the app.
 5. Send small streamed calls until the gateway answers 403 with `LLM cost quota is exceeded`.
-6. Test the month limit in the same way with `monthCostLimitUsd=0.01` and the normal day limit. The money counted so far stays, so the next small call must get 403.
+6. Test the month limit in the same way with `monthCostLimitUsd=0.01` and the normal day limit. Wait two minutes after the run. The money counted so far stays, so the next small call must get 403.
 7. Run again with the values of the file.
 
 The first run and all later runs use the same content filter, `Microsoft.DefaultV2`.
@@ -108,9 +108,9 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 | `maxOutputTokens` | 8000 | | 4000 if the model quota is too small |
 | `reasoningEffort` | low | | `medium` if the answers are too weak |
 | `modelCapacity` | 100 | | 50 or 30 if Azure refuses 100 |
-| `modelName`, `modelVersion` | `gpt-5.4`, `2026-03-05` | | Always change both together. The first choice was `gpt-5.6-terra`, `2026-07-09`. Azure does not offer it to this subscription at the moment. Read "Change of the model" first |
+| `modelName`, `modelVersion` | `gpt-5.4`, `2026-03-05` | | Always change both together. The first choice was `gpt-5.6-terra`, `2026-07-09`. Azure refuses it for this subscription at the moment. Do not run validate, a preview or a deployment with it before Microsoft has lifted the block. The static check is allowed. Read "Change of the model" first |
 | `contentFilterName` | `Microsoft.DefaultV2` | | `survey-text` only after the user said yes. Read "Content filter" first |
-| `webLocation` | `eastus2` | | `westus3` only after the user said yes. Possible only while plan and web app do not exist |
+| `webLocation` | `westus3` | | Approved by the user on 2026-12-26 for the plan and the web app. Do not change it any more: it is possible only while plan and web app do not exist |
 
 `directFoundry` stays `false`. With `true` the app goes around the gateway and the dollar limits do not work. This needs a new approval. Going back to `false` does not remove the extra role from the app.
 
@@ -124,9 +124,9 @@ Do not "correct" the value `High` in the template. `severityThreshold` `High` bl
 
 ### Change of the model
 
-Change `modelName` and `modelVersion`. The dollar limits belong to the alias of one model. After the change the old alias stays and the new alias has its own limits, so the amounts of both can add up.
+Change `modelName` and `modelVersion`. Do it shortly after 00:00 UTC, because the day limit starts again then. The dollar limits belong to the alias of one model. After the change the old alias stays and the new alias has its own limits, so the amounts of both can add up.
 
-If you change the model in the middle of a month, set `monthCostLimitUsd` to 60 minus the amount already used in this month, and set it back to 60 on the first day of the next month. Do the same with `dayCostLimitUsd` on that day. The cost analysis of the resource group in the Azure portal shows the amount. It is usually 8 to 24 hours behind, so subtract a few dollars more.
+If you change the model in the middle of a month, set `monthCostLimitUsd` to 60 minus the amount already used in this month, and set it back to 60 on the first day of the next month. Do the same with `dayCostLimitUsd` on that day. The cost analysis of the resource group in the Azure portal shows the amount. For this pay-as-you-go subscription it can be up to 72 hours behind, so also subtract three times the day limit from the month limit.
 
 ## Rules for every later run
 
@@ -135,7 +135,7 @@ If you change the model in the middle of a month, set `monthCostLimitUsd` to 60 
 - In a new month `deployBudget` must be `false`. Azure does not accept a start date in a past month. If the budget was never created, write the first day of the new month into `budgetStartDate`.
 - Always use the same Entra app for the bot.
 - Create the GitHub environment `azure-dev` with the branch rule `azure/dev` before you set the variable `AZURE_DEPLOY`. The deploy identity has rights only on this web app, but it can read the app settings there, and the code that it deploys runs with the identity of the app. The branch rule is the protection.
-- The shared keys of the log workspace are switched off. After the first run, check that the logs of the web app arrive.
+- The shared keys of the log workspace are switched off. The preview does not show this. Read `features.disableLocalAuth` of the workspace back after the run. It must be `true`. After the first run, check that the logs of the web app arrive.
 - Each run writes the complete list of app settings and all tags. Something that somebody added by hand in the portal is lost. Add it to the template instead.
 - A run can restart the web app. Do not run it during a demo.
 - After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template does not accept the terms of Teams for you.
