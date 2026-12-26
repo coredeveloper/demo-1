@@ -3,12 +3,14 @@
  * Test script for the deployed demo. Only Node and fetch, no packages.
  *
  *   node scripts/smoke/smoke.mjs --url <address> --level quick|full
- *        [--commit <sha>] [--gap <seconds>] [--json <file>]
+ *        [--commit <sha>] [--gap <seconds>] [--patience <seconds>] [--json <file>]
  *   node scripts/smoke/smoke.mjs --url <address> --only rate-limit
  *   node scripts/smoke/smoke.mjs --self-test        (GitHub Actions only)
  *
  * quick asks one question, full asks every question in questions.json. The
  * questions cost money, so there are never more than 16 in one run.
+ * A page has 20 seconds (--patience). If it is too slow or the connection breaks,
+ * it gets one second try, and the log says so. A question never gets one.
  * Exit codes: 0 passed, 1 failed, 2 stopped by a usage limit.
  */
 import { spawn } from "node:child_process";
@@ -28,6 +30,18 @@ export const MAX_QUESTIONS = 16;
 /** Waiting times when the server does not send Retry-After. */
 const REQUEST_LIMIT_WAIT_S = 600;
 const BUSY_WAIT_S = 60;
+
+/** The server or the connection was not ready. Says nothing about the page itself. */
+const NOT_READY_STATUS = [502, 503, 504];
+const NOT_READY_CODES = [
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+];
 
 /* ── reading an answer ─────────────────────────────────────────────── */
 
@@ -331,10 +345,11 @@ const waitFrom = (res, fallback) => {
 };
 
 class Run {
-  constructor({ url, commit, gap }) {
+  constructor({ url, commit, gap, patience }) {
     this.url = url.replace(/\/+$/, "");
     this.commit = commit;
     this.gap = gap;
+    this.patience = patience;
     this.sent = 0;
     this.lastQuestion = -Infinity;
     this.results = [];
@@ -344,6 +359,24 @@ class Run {
 
   async request(route, init = {}) {
     return fetch(this.url + route, { signal: AbortSignal.timeout(60_000), ...init });
+  }
+
+  /** A page or a file with its content. Only a slow server or a broken connection gets a second try. */
+  async load(route) {
+    for (let attempt = 1; ; attempt++) {
+      let reason;
+      try {
+        const res = await this.request(route, { signal: AbortSignal.timeout(this.patience * 1000) });
+        const body = Buffer.from(await res.arrayBuffer());
+        if (attempt === 1 || !NOT_READY_STATUS.includes(res.status)) return { res, body };
+        reason = `status ${res.status}`;
+      } catch (e) {
+        const isLate = e.name === "TimeoutError";
+        reason = isLate ? `no answer in ${this.patience} seconds` : (e.cause?.code ?? e.cause?.message ?? e.message);
+        if (attempt === 1 || !(isLate || NOT_READY_CODES.includes(reason))) throw new Error(`${route}: ${reason}`);
+      }
+      console.log(`      second try for ${route}: ${reason}`);
+    }
   }
 
   /** For routes with a request limit: 429 says nothing about the test itself. */
@@ -457,8 +490,11 @@ class Run {
   async pages() {
     const findings = [];
     const load = async (route, type) => {
-      const res = await this.request(route);
-      const body = Buffer.from(await res.arrayBuffer());
+      const { res, body } = await this.load(route).catch((e) => {
+        findings.push(e.message);
+        return { body: Buffer.alloc(0) };
+      });
+      if (!res) return body;
       if (res.status !== 200) findings.push(`${route}: status ${res.status}`);
       else if (!(res.headers.get("content-type") ?? "").includes(type)) {
         findings.push(`${route}: type ${res.headers.get("content-type")}`);
@@ -484,9 +520,13 @@ class Run {
 
   async teamsEndpoint() {
     const findings = [];
-    const status = await (await this.request("/api/messages")).json();
-    if (status.configured !== true) findings.push(`configured is ${status.configured}`);
-    if (status.outboundAuth !== "ok") findings.push(`outboundAuth is ${status.outboundAuth}`);
+    const { res: state, body: stateBody } = await this.load("/api/messages");
+    if (state.status !== 200) findings.push(`GET: status ${state.status}`);
+    else {
+      const { configured, outboundAuth } = JSON.parse(stateBody);
+      if (configured !== true) findings.push(`configured is ${configured}`);
+      if (outboundAuth !== "ok") findings.push(`outboundAuth is ${outboundAuth}`);
+    }
 
     // "typing" starts no agent run, even if a wrong token is accepted.
     const activity = {
@@ -686,6 +726,8 @@ const FAKE_ANSWERS = {
 export async function startFakeServer(fault = "none") {
   const threads = new Map();
   let agentRequests = 0;
+  /** So many requests for the page /financial never get an answer. */
+  let hanging = { "hangs-once": 1, "hangs-always": Infinity }[fault] ?? 0;
 
   const agent = async (body, reply, res) => {
     agentRequests += 1;
@@ -759,7 +801,9 @@ export async function startFakeServer(fault = "none") {
       res.end(isText ? content : JSON.stringify(content));
     };
     const route = `${req.method} ${req.url}`;
-    if (route === "GET /api/health") reply(200, { status: "ok", commit: fault === "old-commit" ? "b".repeat(40) : COMMIT });
+    if (route === "GET /financial" && hanging-- > 0) return;
+    if (route === "GET /financial" && fault === "status-500") reply(500, "broken");
+    else if (route === "GET /api/health") reply(200, { status: "ok", commit: fault === "old-commit" ? "b".repeat(40) : COMMIT });
     else if (["GET /", "GET /surveys", "GET /financial"].includes(route)) reply(200, '<script src="/_next/static/chunks/main.js"></script>');
     else if (route === `GET ${QUESTIONS.surveyPage.route}`) reply(200, `<h2>${QUESTIONS.surveyPage.facility}</h2>`);
     else if (route === "GET /_next/static/chunks/main.js") reply(200, "0;", { "content-type": "application/javascript" });
@@ -785,8 +829,9 @@ export async function startFakeServer(fault = "none") {
 }
 
 const FULL = ["--level", "full", "--commit", COMMIT];
+const IMPATIENT = ["--level", "quick", "--patience", "2"];
 const SELF_TESTS = [
-  // name, fault of the server, arguments, exit code, failed tests, questions
+  // name, fault of the server, arguments, exit code, failed tests, questions, pages with a second try
   ["healthy server", "none", FULL, 0, [], QUESTIONS.questions.length],
   ["healthy server, level quick", "none", ["--level", "quick"], 0, [], 1],
   ["request limit", "none", ["--only", "rate-limit"], 0, [], 0],
@@ -797,13 +842,16 @@ const SELF_TESTS = [
   ['planted fault "missing DRAFT label"', "no-draft", FULL, 1, ["T12"], QUESTIONS.questions.length],
   ['planted fault "old commit"', "old-commit", FULL, 1, ["T5"], QUESTIONS.questions.length],
   ['planted fault "permanent 429"', "always-429", FULL, 2, [], 2],
+  ["a page that hangs once", "hangs-once", IMPATIENT, 0, [], 1, ["/financial"]],
+  ['planted fault "hanging page"', "hangs-always", IMPATIENT, 1, ["T6"], 1, ["/financial"]],
+  ['planted fault "page with status 500"', "status-500", IMPATIENT, 1, ["T6"], 1],
 ];
 
 /** Runs this script as its own process against a fake server for each case. */
 async function selfTest() {
   const folder = mkdtempSync(path.join(tmpdir(), "smoke-"));
   const outcomes = await Promise.all(
-    SELF_TESTS.map(async ([name, fault, args, exitCode, failed, questions], i) => {
+    SELF_TESTS.map(async ([name, fault, args, exitCode, failed, questions, repeated = []], i) => {
       const server = await startFakeServer(fault);
       const json = path.join(folder, `${i}.json`);
       const child = spawn(process.execPath, [FILE, "--url", server.url, "--gap", "0", "--json", json, ...args]);
@@ -818,8 +866,14 @@ async function selfTest() {
       } catch {
         /* reported as a wrong result */
       }
-      const ok = code === exitCode && String(result.failed) === String(failed) && result.questions === questions;
-      return { ok, output, line: `${name}: exit code ${code}, failed ${result.failed.join(", ") || "nothing"}` };
+      const tries = [...output.matchAll(/ second try for (\S+): ./g)].map(([, route]) => route);
+      const ok =
+        code === exitCode &&
+        String(result.failed) === String(failed) &&
+        result.questions === questions &&
+        String(tries) === String(repeated);
+      const second = tries.length ? `, second try for ${tries.join(", ")}` : "";
+      return { ok, output, line: `${name}: exit code ${code}, failed ${result.failed.join(", ") || "nothing"}${second}` };
     }),
   );
   for (const { ok, output, line } of outcomes) {
@@ -827,7 +881,8 @@ async function selfTest() {
     if (!ok) console.log(output.replace(/^/gm, "      "));
   }
   const wrong = outcomes.filter((o) => !o.ok).length;
-  console.log(wrong ? `\n${wrong} self-test(s) with a wrong result.` : "\nSelf-test passed: exactly the 5 planted faults were found.");
+  const planted = SELF_TESTS.filter(([name]) => name.startsWith("planted fault")).length;
+  console.log(wrong ? `\n${wrong} self-test(s) with a wrong result.` : `\nSelf-test passed: exactly the ${planted} planted faults were found.`);
   return wrong ? 1 : 0;
 }
 
@@ -840,6 +895,7 @@ function options() {
       level: { type: "string" },
       commit: { type: "string" },
       gap: { type: "string", default: "45" },
+      patience: { type: "string", default: "20" },
       json: { type: "string" },
       only: { type: "string" },
       "self-test": { type: "boolean", default: false },
@@ -856,7 +912,9 @@ function options() {
   if (values.commit !== undefined && !/^[0-9a-f]{7,40}$/.test(values.commit)) throw new Error("--commit needs a commit hash");
   const gap = Number(values.gap);
   if (!(gap >= 0)) throw new Error("--gap needs seconds");
-  return { ...values, gap };
+  const patience = Number(values.patience);
+  if (!(patience > 0)) throw new Error("--patience needs seconds");
+  return { ...values, gap, patience };
 }
 
 async function main() {

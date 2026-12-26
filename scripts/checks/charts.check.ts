@@ -1,7 +1,7 @@
 /*
  * Checks for the answers in the chat window. Charts: every bar is there and has
- * its name, and the other axis has numbers. Text: lists, and what is shown while
- * a chart is built. Run with:
+ * its name, and the other axis has numbers. Text: lists, tables, and what is
+ * shown while a chart is built. Run with:
  *   pnpm exec tsx scripts/checks/charts.check.ts
  * Exits 1 when a check fails. Without a browser all texts have the size 0, so
  * this does not see texts that are cut or lie on top of each other.
@@ -213,6 +213,161 @@ check("no HTML of an answer gets into the page", () => {
   const html = rich([...places, `**${evil}**`, ` *${evil}*`, `\`${evil}\``].join("\n"));
   assert.equal(html.split("&lt;img src=x").length - 1, places.length + 3, html);
   assert.equal(html.replace(/<\/?(p|span|strong|em|code)( class='[\w\s[\].-]*')?>|<br\/>/g, "").match(/[<>]/), null, html);
+});
+
+/* ── tables and divider lines ──────────────────────────────────────── */
+
+/** What a reader sees. Two blocks or cells have a space between them. */
+const visible = (html: string) =>
+  html
+    .replace(/<\/?(?:strong|em|code)[^>]*>/g, "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+const wordsOf = (text: string) => text.match(/[\p{L}\p{N}]+/gu) ?? [];
+const tagsOf = (html: string) => html.match(/<[^>]*>/g);
+
+/** The visible text of all cells: tables, rows, cells. */
+const tablesIn = (html: string) =>
+  [...html.matchAll(/<table[^>]*>([^]*?)<\/table>/g)].map(([, table]) =>
+    [...table.matchAll(/<tr[^>]*>([^]*?)<\/tr>/g)].map(([, row]) =>
+      [...row.matchAll(/<t[hd][ >][^]*?<\/t[hd]>/g)].map(([cell]) => visible(cell)),
+    ),
+  );
+
+/** An answer of the model on 2026-12-26, word for word. */
+const TABLE_ANSWER = [
+  "**Bottom line:** Florida is running **above the portfolio** on margin, occupancy, and labor efficiency, while Maryland is **well below the portfolio** on all three. On **agency use**, I can compare **Florida vs Maryland directly**, but not each state to the portfolio **with confidence** because the state rollup reports **agency %** while the portfolio summary reports **agency hours %** — not the same measure.",
+  "",
+  "### Side-by-side comparison",
+  "",
+  "| Metric | Maryland | Florida | Whole portfolio | MD vs portfolio | FL vs portfolio |",
+  "|---|---:|---:|---:|---:|---:|",
+  "| Operating margin % | **5.5%** | **9.5%** | **8.9%** | **-3.4 pts** | **+0.6 pts** |",
+  "| Occupancy % | **78.8%** | **86.7%** | **84.8%** | **-6.0 pts** | **+1.9 pts** |",
+  "| Labor share of revenue % | **62.2%** | **55.9%** | **57.7%** | **+4.5 pts** | **-1.8 pts** |",
+  "| Agency use | **12.9%** | **5.2%** | **6.5% agency hours** | not directly comparable | not directly comparable |",
+  "",
+  "### What it means operationally",
+  "- **Maryland is the outlier risk state in this comparison.**  ",
+  "  It has the **lowest operating margin (5.5%)**, **lowest occupancy (78.8%)**, and **highest labor burden (62.2% of revenue)** among the three views here.",
+  "- **Florida is outperforming the portfolio average.**  ",
+  "  It posts **higher margin (9.5% vs 8.9%)**, **higher occupancy (86.7% vs 84.8%)**, and **lower labor share (55.9% vs 57.7%)**.",
+  "- **Agency dependence is much heavier in Maryland than Florida.**  ",
+  "  Maryland’s **12.9% agency** is **7.7 points higher** than Florida’s **5.2%**, which likely contributes to its weaker labor economics.",
+  "",
+  "```chart",
+  '{"type":"bar","title":"Maryland vs Florida vs Portfolio","labels":["Operating margin %","Occupancy %","Labor % of revenue"],"datasets":[{"label":"Maryland","data":[5.5,78.8,62.2]},{"label":"Florida","data":[9.5,86.7,55.9]},{"label":"Portfolio","data":[8.9,84.8,57.7]}],"source":"State summary + portfolio summary · illustrative"}',
+  "```",
+  "",
+  "**Takeaway:** Florida is healthier than the portfolio on core operating metrics; Maryland is underperforming on all three and shows materially heavier agency reliance than Florida.  ",
+  "**Source:** `get_state_summary` and `get_portfolio_summary` — **illustrative synthetic demo data, not real PruittHealth performance**.",
+  "",
+  "If you want, I can next turn this into a **“why Maryland trails”** view using labor, occupancy, citations, and POC timeliness by state.",
+].join("\n");
+
+check("a table of an answer has its names, rows, sides and formats", () => {
+  const html = rich(TABLE_ANSWER);
+  assert.deepEqual(tablesIn(html), [
+    [
+      ["Metric", "Maryland", "Florida", "Whole portfolio", "MD vs portfolio", "FL vs portfolio"],
+      ["Operating margin %", "5.5%", "9.5%", "8.9%", "-3.4 pts", "+0.6 pts"],
+      ["Occupancy %", "78.8%", "86.7%", "84.8%", "-6.0 pts", "+1.9 pts"],
+      ["Labor share of revenue %", "62.2%", "55.9%", "57.7%", "+4.5 pts", "-1.8 pts"],
+      ["Agency use", "12.9%", "5.2%", "6.5% agency hours", "not directly comparable", "not directly comparable"],
+    ],
+  ]);
+  const sides = [...html.matchAll(/<t[hd][^>]* class="[^"]*\btext-(left|center|right)\b[^"]*"/g)].map(([, side]) => side);
+  assert.deepEqual(sides, Array(5).fill(["left", ...Array(5).fill("right")]).flat());
+  assert.ok(html.includes("<strong class='text-ph-primary'>-3.4 pts</strong></td>"), "bold in a cell");
+  const withoutChart = TABLE_ANSWER.replace(/```chart[^]*?```/, "");
+  const chartTexts = "Maryland vs Florida vs Portfolio State summary + portfolio summary · illustrative";
+  assert.deepEqual(wordsOf(visible(html)).sort(), wordsOf(`${withoutChart} ${chartTexts}`).sort());
+});
+
+check("while an answer with a table arrives, no signs of the table are visible", () => {
+  for (let length = 1; length <= TABLE_ANSWER.length; length++) {
+    const text = visible(rich(TABLE_ANSWER.slice(0, length)));
+    assert.ok(!/\||:?-{2,}/.test(text), `after ${length} characters: ${text.slice(-120)}`);
+  }
+});
+
+check("a wide table scrolls in its own box, also with the keyboard", () => {
+  assert.match(rich(TABLE_ANSWER), /<div [^>]*tabindex="0"[^>]* class="overflow-x-auto [^"]*"><table /);
+});
+
+const SMALL = "| Name | Value |\n|---|---:|\n| One | 1 |";
+const SMALL_CELLS = [["Name", "Value"], ["One", "1"]];
+const TABLE_CASES: [name: string, text: string, tables: string[][][]][] = [
+  ["a row with fewer cells", `${SMALL}\n| Two |\n| Three | 3 |`, [[...SMALL_CELLS, ["Two", ""], ["Three", "3"]]]],
+  ["a row with more cells", `${SMALL}\n| Two | 2 | extra |`, [[["Name", "Value", ""], ["One", "1", ""], ["Two", "2", "extra"]]]],
+  ["an empty cell in the middle", "| A | B | C |\n|---|---|---|\n| 1 | | 3 |", [[["A", "B", "C"], ["1", "", "3"]]]],
+  ["\\| in a cell", "| Name | Use |\n|---|---|\n| or | a \\| b |\n| code | `c \\| d` |", [[["Name", "Use"], ["or", "a | b"], ["code", "c | d"]]]],
+  ["directly under a line of text", `All **values**:\n${SMALL}`, [SMALL_CELLS]],
+  ["directly under a sentence with |", `Either A | B:\n${SMALL}`, [SMALL_CELLS]],
+  ["followed directly by text", `${SMALL}\nSource: survey dataset.`, [SMALL_CELLS]],
+  ["followed directly by text with |", `${SMALL}\nSource: survey | finance.`, [SMALL_CELLS]],
+  ["in a numbered list", `1. First\n\n   ${SMALL.replaceAll("\n", "\n   ")}\n\n2. Second\n   - Below`, [SMALL_CELLS]],
+  ["in the line of a list item", `1. ${SMALL.replaceAll("\n", "\n   ")}\n2. Second`, [SMALL_CELLS]],
+  ["at the end with a line break", `Text\n\n${SMALL}\n`, [SMALL_CELLS]],
+  ["two tables", `${SMALL}\n\nBetween\n\n${SMALL}`, [SMALL_CELLS, SMALL_CELLS]],
+  ["two tables with only an empty line between them", `${SMALL}\n\n${SMALL}`, [SMALL_CELLS, SMALL_CELLS]],
+  ["no | at the sides", "Name | Value\n---|---:\nOne | 1\n\nText", [SMALL_CELLS]],
+  ["line breaks of Windows", `${SMALL}\n\nText`.replaceAll("\n", "\r\n"), [SMALL_CELLS]],
+  ["a second line of marks before the total", `${SMALL}\n|---|---|\n| Total | 1 |`, [[...SMALL_CELLS, ["Total", "1"]]]],
+  ["cut in a row", `${SMALL}\n| Two`, [[...SMALL_CELLS, ["Two", ""]]]],
+  ["cut in the second line", "Text\n\n| Name | Value |\n|---|--", [[["Name", "Value"]]]],
+  ["cut in the first line", "Text\n\n| Name | Val", [[["Name", "Val"]]]],
+];
+
+check("tables in all places and with uneven rows are shown, and no word is lost", () => {
+  for (const [name, text, tables] of TABLE_CASES) {
+    const html = rich(text);
+    assert.deepEqual(tablesIn(html), tables, name);
+    assert.deepEqual(wordsOf(visible(html)), wordsOf(text), name);
+    assert.ok(!visible(html).includes("--"), `${name}: ${visible(html)}`);
+  }
+});
+
+check("a chart behind a table is still a chart", () => {
+  const html = rich(`${SMALL}\n\n\`\`\`chart\n{"title":"Names","type":"bar","labels":["One"],"datasets":[{"data":[1]}]}\n\`\`\`\nEnd`);
+  assert.deepEqual(tablesIn(html), [SMALL_CELLS]);
+  assert.equal(visible(html), "Name Value One 1 Names End");
+  assert.ok(html.includes("recharts-responsive-container"), html);
+});
+
+check("a table in a list is as far to the right as the text of the list", () => {
+  const start = (text: string) => rich(text).match(/<div class="my-2([^"]*)"><div [^>]*><table/)?.[1].trim();
+  assert.equal(start(SMALL), "");
+  assert.equal(start(`1. First\n   ${SMALL.replaceAll("\n", "\n   ")}`), "pl-3");
+});
+
+check("a sentence with | in it stays as it is", () => {
+  assert.equal(rich("Choose A | B, or a || b.\n|x| is 5.\nEnd | of\n\ntext"), "<p>Choose A | B, or a || b.<br/>|x| is 5.<br/>End | of<br/><br/>text</p>");
+});
+
+check("a line with only ---, *** or ___ is a thin line", () => {
+  for (const mark of ["---", "***", "___", "-----", "* * *", "---  "]) {
+    const html = rich(`**One**\n\n${mark}\n\n## Two\n${mark}\nThree **3**`);
+    assert.equal(html.match(/<hr [^>]*>/g)?.length, 2, `${mark}: ${html}`);
+    assert.equal(visible(html), "One Two Three 3", mark);
+    assert.equal(html.match(/<strong/g)?.length, 2, `${mark}: ${html}`);
+  }
+  assert.equal(visible(rich("Text\n\n---")), "Text");
+});
+
+check("no HTML of an answer gets into the tags of a table", () => {
+  const evils = [`<img src=x onerror="alert(1)">`, `" onfocus="alert(1)" x="`, `' onfocus='alert(1)' x='`, "</td></table><script>alert(1)</script>"];
+  const table = (text: string) => rich(`| ${text} | **${text}** |\n|---|:---:|\n| \`${text}\` | *${text}* | ${text} |\n| ${text}`);
+  for (const evil of evils) {
+    const html = table(evil);
+    assert.equal(tablesIn(html).length, 1, "tables");
+    assert.deepEqual(tagsOf(html), tagsOf(table("harmless")), html);
+    assert.equal(visible(html).split(evil).length - 1, 6, html);
+  }
 });
 
 console.log(failures === 0 ? "\nAll checks passed." : `\n${failures} check(s) failed.`);

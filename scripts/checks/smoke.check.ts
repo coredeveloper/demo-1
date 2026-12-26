@@ -491,13 +491,15 @@ function wrongAnswersCheck() {
 
 /* ── a whole run against a server of this check ────────────────────── */
 
-type Outcome = { results: { id: string; findings: string[] }[] };
+type Outcome = { results: { id: string; findings: string[] }[]; output: string };
 
-async function runAgainst(level: string, answer: (route: string, body: string) => Response): Promise<Outcome> {
+/** Without an answer the connection breaks. */
+async function runAgainst(level: string, answer: (route: string, body: string) => Response | null): Promise<Outcome> {
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const bytes of req) body += bytes;
     const reply = answer(`${req.method} ${req.url}`, body);
+    if (!reply) return req.socket.destroy();
     res.writeHead(reply.status, Object.fromEntries(reply.headers));
     res.end(Buffer.from(await reply.arrayBuffer()));
   });
@@ -514,7 +516,7 @@ async function runAgainst(level: string, answer: (route: string, body: string) =
   server.closeAllConnections();
   server.close();
   assert.ok(existsSync(json), output);
-  return JSON.parse(readFileSync(json, "utf8"));
+  return { ...JSON.parse(readFileSync(json, "utf8")), output };
 }
 
 /** The browser sends the text parts back as it got them, for example those before and after a tool call. */
@@ -576,6 +578,45 @@ async function surveyPageCheck() {
   assert.notEqual(other.findings.length, 0, "a survey page without the name of the facility is accepted");
 }
 
+/** A slow start of the app is no fault, but every other wrong answer is one at once. */
+async function secondTryCheck() {
+  const status = (code: number) => new Response("not ready", { status: code });
+  const page = (type: string, text: string) => new Response(text, { headers: { "content-type": type } });
+  const pdf = "GET /samples/fleming-island-f0677.pdf";
+  // The answers one after another. The last one stays.
+  const plan: Record<string, (() => Response | null)[]> = {
+    "GET /": [() => status(504)],
+    "GET /surveys": [() => status(503), () => page("text/html", "all surveys")],
+    "GET /financial": [() => status(500), () => page("text/html", "finance")],
+    [pdf]: [() => null, () => page("application/pdf", "%PDF-1.7")],
+    "GET /api/messages": [() => status(502), () => Response.json({ configured: true, outboundAuth: "ok" })],
+    "POST /api/agent": [() => status(503)],
+  };
+  const requests: Record<string, number> = {};
+  const { results, output } = await runAgainst("quick", (route) => {
+    const answers = plan[route];
+    if (!answers) return status(404);
+    requests[route] = (requests[route] ?? 0) + 1;
+    return answers[Math.min(requests[route], answers.length) - 1]();
+  });
+  assert.deepEqual(requests, {
+    "GET /": 2,
+    "GET /surveys": 2,
+    "GET /financial": 1,
+    [pdf]: 2,
+    "GET /api/messages": 2,
+    "POST /api/agent": 1,
+  });
+  const findings = (id: string) => results.find((r) => r.id === id)?.findings.join("\n") ?? "";
+  assert.match(findings("T6"), /^\/: status 504$/m);
+  assert.match(findings("T6"), /^\/financial: status 500$/m);
+  assert.doesNotMatch(findings("T6"), /^\/surveys: |pdf/im);
+  assert.doesNotMatch(findings("T17"), /GET|configured|outboundAuth/);
+  const lines = [...output.matchAll(/^ +second try for (\S+): (.+)$/gm)].map(([, route, reason]) => `${route}: ${reason}`);
+  assert.deepEqual(lines.filter((l) => !l.includes(".pdf")).sort(), ["/: status 504", "/api/messages: status 502", "/surveys: status 503"]);
+  assert.equal(lines.length, 4, output);
+}
+
 function selfTestCheck() {
   const run = spawnSync(process.execPath, [inRoot("scripts/smoke/smoke.mjs"), "--self-test"], {
     encoding: "utf8",
@@ -591,10 +632,13 @@ function selfTestCheck() {
       "missing DRAFT label: exit code 1, failed T12",
       "old commit: exit code 1, failed T5",
       "permanent 429: exit code 2, failed nothing",
+      "hanging page: exit code 1, failed T6, second try for /financial",
+      "page with status 500: exit code 1, failed T6",
     ],
     output,
   );
   assert.match(output, /^ {2}✓ healthy server: exit code 0, failed nothing$/m);
+  assert.match(output, /^ {2}✓ a page that hangs once: exit code 0, failed nothing, second try for \/financial$/m);
   assert.equal(run.status, 0, output);
 }
 
@@ -742,7 +786,8 @@ async function main() {
   await check("swapped numbers and a wrong grade in the text are found", wrongAnswersCheck);
   await check("the text parts of an answer go back as separate parts", partsCheck);
   await check("T6 opens a survey page with an ID from another day", surveyPageCheck);
-  await check("the self-test finds exactly the five planted faults", selfTestCheck);
+  await check("a page that is not ready gets one second try, a question and a wrong page get none", secondTryCheck);
+  await check("the self-test finds exactly the seven planted faults", selfTestCheck);
   await check("the Teams manifest fits the official schema 1.30, personal chat only", () => manifestCheck());
   await check("without the official schema there is a warning, with it the check is strict", schemaOutageCheck);
   await check("the icons have the right sizes", iconCheck);
