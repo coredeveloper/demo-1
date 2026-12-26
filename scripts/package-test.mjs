@@ -320,6 +320,10 @@ async function showsPages(app) {
   ]);
   assert.ok(survey.includes(`>${surveyPage.facility}<`), `${surveyPage.route} does not show ${surveyPage.facility}`);
   assert.ok(pdf.startsWith("%PDF-"), "the PDF is not a PDF");
+  for (const rest of ["?from=test", "/insights?from=test"]) {
+    const res = await fetch(`${app.url}/finance${rest}`, { redirect: "manual", signal: AbortSignal.timeout(20_000) });
+    same(`${res.status} ${res.headers.get("location")}`, `307 /financial${rest}`, `the answer of /finance${rest}`);
+  }
   const asset = home.match(/\/_next\/static\/[^"'\\\s?]+\.js/);
   assert.ok(asset, "/ names no file under /_next/static");
   await load(asset[0], "javascript");

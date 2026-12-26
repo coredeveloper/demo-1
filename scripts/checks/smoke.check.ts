@@ -663,7 +663,9 @@ function selfTestCheck() {
   assert.match(output, /^ {2}✓ healthy server: exit code 0, failed nothing$/m);
   assert.match(output, /^ {2}✓ healthy server with a sign-in: exit code 0, failed nothing$/m);
   assert.match(output, /^ {2}✓ healthy server with a sign-in, only from outside: exit code 0, failed nothing$/m);
-  assert.match(output, /^ {2}✓ a page that hangs once: exit code 0, failed nothing, second try for \/financial$/m);
+  for (const name of ["a page that hangs once", "a page that needs longer than the first limit", "a page with a short 503"]) {
+    assert.match(output, new RegExp(`^ {2}✓ ${name}: exit code 0, failed nothing, second try for /financial$`, "m"));
+  }
   assert.equal(run.status, 0, output);
 }
 

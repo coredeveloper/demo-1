@@ -542,7 +542,7 @@ class Run {
 
   async pages() {
     const findings = [];
-    const load = async (route, type) => {
+    const load = async (route, type, end) => {
       const { res, body } = await this.load(route).catch((e) => {
         findings.push(e.message);
         return { body: Buffer.alloc(0) };
@@ -554,6 +554,7 @@ class Run {
       else if (!(res.headers.get("content-type") ?? "").includes(type)) {
         findings.push(`${route}: type ${res.headers.get("content-type")}`);
       } else if (body.length === 0) findings.push(`${route}: empty`);
+      else if (end && res.url !== this.url + end) findings.push(`${route}: leads to ${res.url.slice(this.url.length)}, not to ${end}`);
       return body;
     };
     // The number of the day at its end is long ago, as in an old link.
@@ -564,6 +565,7 @@ class Run {
       load("/financial", "text/html"),
       load("/samples/fleming-island-f0677.pdf", "application/pdf"),
       load(surveyRoute, "text/html"),
+      load("/finance?from=smoke", "text/html", "/financial?from=smoke"),
     ]);
     if (!survey.toString("utf8").includes(`>${facility}<`)) findings.push(`${surveyRoute}: does not show "${facility}"`);
     if (pdf.subarray(0, 5).toString("latin1") !== "%PDF-") findings.push("the PDF is not a PDF");
@@ -587,7 +589,7 @@ class Run {
       [400, 404, 405].includes(res.status) || (res.status >= 300 && res.status < 400 && FREE_PATHS.includes(pathIn(res)));
 
     const closed = [
-      ...["/", "/surveys", "/financial", QUESTIONS.surveyPage.route, "/samples/fleming-island-f0677.pdf"],
+      ...["/", "/surveys", "/financial", "/finance", QUESTIONS.surveyPage.route, "/samples/fleming-island-f0677.pdf"],
       this.asset ?? "/_next/static/chunks/main.js",
       ...["/api/agent", "/api/pair", "/api/poc-draft"],
     ].map((route) => ["GET", route]);
@@ -830,6 +832,8 @@ export async function startFakeServer(fault = "none") {
   let agentRequests = 0;
   /** So many requests for the page /financial never get an answer. */
   let hanging = { "hangs-once": 1, "hangs-always": Infinity }[fault] ?? 0;
+  /** With the fault "short-503", /financial is ready a moment after its first request. */
+  let readyAt = 0;
 
   const agent = async (body, reply, res) => {
     agentRequests += 1;
@@ -918,9 +922,15 @@ export async function startFakeServer(fault = "none") {
       return;
     }
     if (route === "GET /financial" && hanging-- > 0) return;
+    if (route === "GET /financial" && fault === "slow-page") await sleep(3000);
+    if (route === "GET /financial" && fault === "short-503") {
+      readyAt ||= performance.now() + 250;
+      if (performance.now() < readyAt) return reply(503, "not ready");
+    }
     if (route === "GET /financial" && fault === "status-500") reply(500, "broken");
     else if (route === "GET /api/health") reply(200, { status: "ok", commit: fault === "old-commit" ? "b".repeat(40) : COMMIT });
-    else if (["GET /", "GET /surveys", "GET /financial"].includes(route)) reply(200, '<script src="/_next/static/chunks/main.js"></script>');
+    else if (/^GET \/finance(\?|$)/.test(route)) reply(307, "", { location: req.url.replace("/finance", "/financial") });
+    else if (["GET /", "GET /surveys", "GET /financial", "GET /financial?from=smoke"].includes(route)) reply(200, '<script src="/_next/static/chunks/main.js"></script>');
     else if (route === `GET ${QUESTIONS.surveyPage.route}`) reply(200, `<h2>${QUESTIONS.surveyPage.facility}</h2>`);
     else if (route === "GET /_next/static/chunks/main.js") reply(200, "0;", { "content-type": "application/javascript" });
     else if (route === "GET /samples/fleming-island-f0677.pdf") reply(200, "%PDF-1.7", { "content-type": "application/pdf" });
@@ -960,6 +970,8 @@ const SELF_TESTS = [
   ['planted fault "old commit"', "old-commit", FULL, 1, ["T5"], QUESTIONS.questions.length],
   ['planted fault "permanent 429"', "always-429", FULL, 2, [], 2],
   ["a page that hangs once", "hangs-once", IMPATIENT, 0, [], 1, ["/financial"]],
+  ["a page that needs longer than the first limit", "slow-page", IMPATIENT, 0, [], 1, ["/financial"]],
+  ["a page with a short 503", "short-503", IMPATIENT, 0, [], 1, ["/financial"]],
   ['planted fault "hanging page"', "hangs-always", IMPATIENT, 1, ["T6"], 1, ["/financial"]],
   ['planted fault "page with status 500"', "status-500", IMPATIENT, 1, ["T6"], 1],
   ["healthy server with a sign-in", "sign-in", IMPATIENT, 0, [], 1],
