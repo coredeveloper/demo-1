@@ -152,6 +152,7 @@ If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the sam
   - `principalId`, the address of the bot and the app settings, because the preview shows the formula or no old value.
   - `siteConfig` of the web app, because the preview does not read the old values. Compare them with `az webapp config show`.
   - `deploymentEnvironment` of the Teams channel. The template does not set it.
+  - `Create` of `publicNetworkAccess` for the bot. The template sets it each time, but Azure does not return this value.
 
 ## If something goes wrong
 

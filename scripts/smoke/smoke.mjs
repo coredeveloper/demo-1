@@ -368,12 +368,12 @@ class Run {
       try {
         const res = await this.request(route, { signal: AbortSignal.timeout(this.patience * 1000) });
         const body = Buffer.from(await res.arrayBuffer());
-        if (attempt === 1 || !NOT_READY_STATUS.includes(res.status)) return { res, body };
+        if (attempt === 2 || !NOT_READY_STATUS.includes(res.status)) return { res, body };
         reason = `status ${res.status}`;
       } catch (e) {
         const isLate = e.name === "TimeoutError";
         reason = isLate ? `no answer in ${this.patience} seconds` : (e.cause?.code ?? e.cause?.message ?? e.message);
-        if (attempt === 1 || !(isLate || NOT_READY_CODES.includes(reason))) throw new Error(`${route}: ${reason}`);
+        if (attempt === 2 || !(isLate || NOT_READY_CODES.includes(reason))) throw new Error(`${route}: ${reason}`);
       }
       console.log(`      second try for ${route}: ${reason}`);
     }

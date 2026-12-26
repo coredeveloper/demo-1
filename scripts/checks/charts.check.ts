@@ -290,8 +290,11 @@ check("a table of an answer has its names, rows, sides and formats", () => {
 
 check("while an answer with a table arrives, no signs of the table are visible", () => {
   for (let length = 1; length <= TABLE_ANSWER.length; length++) {
-    const text = visible(rich(TABLE_ANSWER.slice(0, length)));
+    const html = rich(TABLE_ANSWER.slice(0, length));
+    const text = visible(html);
     assert.ok(!/\||:?-{2,}/.test(text), `after ${length} characters: ${text.slice(-120)}`);
+    const cells = tablesIn(html).flat(2);
+    assert.ok(!cells.some((cell) => cell.includes("**")), `after ${length} characters: ${cells.join(" / ")}`);
   }
 });
 
@@ -319,6 +322,7 @@ const TABLE_CASES: [name: string, text: string, tables: string[][][]][] = [
   ["line breaks of Windows", `${SMALL}\n\nText`.replaceAll("\n", "\r\n"), [SMALL_CELLS]],
   ["a second line of marks before the total", `${SMALL}\n|---|---|\n| Total | 1 |`, [[...SMALL_CELLS, ["Total", "1"]]]],
   ["cut in a row", `${SMALL}\n| Two`, [[...SMALL_CELLS, ["Two", ""]]]],
+  ["cut in a bold cell", `${SMALL}\n| **Two** | **2`, [[...SMALL_CELLS, ["Two", "2"]]]],
   ["cut in the second line", "Text\n\n| Name | Value |\n|---|--", [[["Name", "Value"]]]],
   ["cut in the first line", "Text\n\n| Name | Val", [[["Name", "Val"]]]],
 ];
