@@ -617,6 +617,26 @@ async function secondTryCheck() {
   assert.equal(lines.length, 4, output);
 }
 
+/** Without the token, a redirect to the sign-in page of Microsoft must not look like a page of the app. */
+async function foreignPageCheck() {
+  const foreign = createServer((_, res) => res.writeHead(200, { "content-type": "text/html" }).end("Sign in"));
+  await new Promise<void>((done) => foreign.listen(0, "127.0.0.1", done));
+  const location = `http://127.0.0.1:${(foreign.address() as AddressInfo).port}/`;
+  try {
+    const { results } = await runAgainst("quick", (route) =>
+      route.startsWith("GET /api/") ? new Response("not found", { status: 404 }) : new Response(null, { status: 302, headers: { location } }),
+    );
+    const findings = results.find((r) => r.id === "T6")?.findings ?? [];
+    for (const route of ["/", "/surveys", "/financial"]) {
+      assert.ok(findings.some((f) => f.startsWith(`${route}: leads to 127.0.0.1`)), `${route}\n${findings.join("\n")}`);
+    }
+    assert.ok(!results.some((r) => r.id === "T24"), "T24 runs only with a token");
+  } finally {
+    foreign.closeAllConnections();
+    foreign.close();
+  }
+}
+
 function selfTestCheck() {
   const run = spawnSync(process.execPath, [inRoot("scripts/smoke/smoke.mjs"), "--self-test"], {
     encoding: "utf8",
@@ -634,10 +654,15 @@ function selfTestCheck() {
       "permanent 429: exit code 2, failed nothing",
       "hanging page: exit code 1, failed T6, second try for /financial",
       "page with status 500: exit code 1, failed T6",
+      "one page is open: exit code 1, failed T24",
+      "free by the beginning of the path: exit code 1, failed T24",
+      "no sign-in at all: exit code 1, failed T24",
     ],
     output,
   );
   assert.match(output, /^ {2}✓ healthy server: exit code 0, failed nothing$/m);
+  assert.match(output, /^ {2}✓ healthy server with a sign-in: exit code 0, failed nothing$/m);
+  assert.match(output, /^ {2}✓ healthy server with a sign-in, only from outside: exit code 0, failed nothing$/m);
   assert.match(output, /^ {2}✓ a page that hangs once: exit code 0, failed nothing, second try for \/financial$/m);
   assert.equal(run.status, 0, output);
 }
@@ -787,7 +812,8 @@ async function main() {
   await check("the text parts of an answer go back as separate parts", partsCheck);
   await check("T6 opens a survey page with an ID from another day", surveyPageCheck);
   await check("a page that is not ready gets one second try, a question and a wrong page get none", secondTryCheck);
-  await check("the self-test finds exactly the seven planted faults", selfTestCheck);
+  await check("a page that leads to a sign-in elsewhere is not accepted as a page", foreignPageCheck);
+  await check("the self-test finds exactly the ten planted faults", selfTestCheck);
   await check("the Teams manifest fits the official schema 1.30, personal chat only", () => manifestCheck());
   await check("without the official schema there is a warning, with it the check is strict", schemaOutageCheck);
   await check("the icons have the right sizes", iconCheck);

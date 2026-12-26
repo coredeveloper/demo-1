@@ -32,16 +32,26 @@ function check(name: string, run: () => void) {
 
 /* ── client address ────────────────────────────────────────────────── */
 
-const ipFrom = (forwarded?: string) =>
+const ipFrom = (forwarded?: string, azure?: string) =>
   clientIp(
     new Request("https://demo.example/", {
-      headers: forwarded === undefined ? {} : { "x-forwarded-for": forwarded },
+      headers: {
+        ...(forwarded === undefined ? {} : { "x-forwarded-for": forwarded }),
+        ...(azure === undefined ? {} : { "client-ip": azure }),
+      },
     }),
   );
 
 check("a forged first X-Forwarded-For entry is ignored", () => {
   assert.equal(ipFrom("198.51.100.1, 203.0.113.7:51234"), "203.0.113.7");
   assert.equal(ipFrom("198.51.100.1,198.51.100.2,203.0.113.7"), "203.0.113.7");
+});
+check("behind the sign-in, Client-IP still tells the visitors apart", () => {
+  // The sign-in adds its own address, or puts it in the place of the list.
+  for (const forwarded of ["203.0.113.7:51234, 169.254.130.1", "169.254.130.1", undefined]) {
+    assert.equal(ipFrom(forwarded, "203.0.113.7:51234"), "203.0.113.7", `for ${forwarded}`);
+    assert.equal(ipFrom(forwarded, "[2001:db8:1:2::1]:51234"), "2001:db8:1:2::/64", `for ${forwarded}`);
+  }
 });
 check("IPv4 with a port loses the port", () => {
   assert.equal(ipFrom("203.0.113.7:443"), "203.0.113.7");
