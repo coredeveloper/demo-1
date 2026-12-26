@@ -1,0 +1,75 @@
+Approved Azure resources of the PruittHealth demo app
+=====================================================
+
+Approved on 2026-12-25. main.json creates exactly these 32 resources when
+directFoundry=false and deployBudget=true. Everything lies in the resource group
+rg-pruitthealth-demo-dev. The region is East US 2, except where a line says something else.
+The user approved West US 3 for lines 17 and 18 on 2026-12-26.
+Format: number | type | name | size or role
+
+Resource group and logs
+ 1 | Microsoft.Resources/resourceGroups | rg-pruitthealth-demo-dev | holds everything
+ 2 | Microsoft.OperationalInsights/workspaces | log-pruitthealth-demo-dev | pay per GB, at most 0.2 GB a day, 30 days
+
+Storage
+ 3 | Microsoft.Storage/storageAccounts | stpruitthealthdemodev | Standard_LRS, no keys, no public access
+ 4 | Microsoft.Storage/storageAccounts/blobServices/containers | stpruitthealthdemodev/default/agent-memory | private
+ 5 | Microsoft.Storage/storageAccounts/managementPolicies | stpruitthealthdemodev/default | deletes old data after 1, 30 and 60 days
+
+Identities
+ 6 | Microsoft.ManagedIdentity/userAssignedIdentities | id-pruitthealth-demo-app | identity of the web app and the bot
+ 7 | Microsoft.ManagedIdentity/userAssignedIdentities | id-pruitthealth-demo-deploy | identity for GitHub Actions
+ 8 | Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials | id-pruitthealth-demo-deploy/github-azure-dev | only the GitHub environment azure-dev
+
+Microsoft Foundry
+ 9 | Microsoft.CognitiveServices/accounts | aif-pruitthealth-demo-dev | S0, kind AIServices, no keys
+10 | Microsoft.CognitiveServices/accounts/raiPolicies | aif-pruitthealth-demo-dev/survey-text | content filter, blocks only high severity, prepared but not used by the model
+11 | Microsoft.CognitiveServices/accounts/deployments | aif-pruitthealth-demo-dev/gpt-5.4 | version 2026-03-05, DataZoneStandard, 100 units, content filter Microsoft.DefaultV2
+12 | Microsoft.CognitiveServices/accounts/projects | aif-pruitthealth-demo-dev/pruitthealth | project
+
+Azure AI Gateway
+13 | Microsoft.ApiManagement/aigateways | aigw-pruitthealth-dev | Standard (default)
+14 | Microsoft.ApiManagement/aigateways/workspaces/modelProviders | aigw-pruitthealth-dev/default/foundry | connection to Foundry
+15 | Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models | aigw-pruitthealth-dev/default/foundry/gpt-5-4 | the model
+16 | Microsoft.ApiManagement/aigateways/workspaces/aliases | aigw-pruitthealth-dev/default/gpt-5-4 | alias gpt-5.4 with two dollar limits
+
+Web app
+17 | Microsoft.Web/serverfarms | asp-pruitthealth-demo-dev | Linux B1, 1 instance, region West US 3
+18 | Microsoft.Web/sites | app-pruitthealth-demo-dev | Node 24, region West US 3
+19 | Microsoft.Web/sites/basicPublishingCredentialsPolicies | app-pruitthealth-demo-dev/scm | off
+20 | Microsoft.Web/sites/basicPublishingCredentialsPolicies | app-pruitthealth-demo-dev/ftp | off
+21 | Microsoft.Web/sites/config | app-pruitthealth-demo-dev/appsettings | all app settings
+22 | Microsoft.Insights/diagnosticSettings | to-log-analytics on app-pruitthealth-demo-dev | console and platform logs
+
+Bot and budget
+23 | Microsoft.BotService/botServices | bot-pruitthealth-agent-dev | F0 (free), region global
+24 | Microsoft.BotService/botServices/channels | bot-pruitthealth-agent-dev/MsTeamsChannel | Teams, region global
+25 | Microsoft.Consumption/budgets | budget-pruitthealth-demo-dev | 100 dollars a month, e-mail at 80 and at 100 dollars
+
+Role assignments (Microsoft.Authorization/roleAssignments). Azure shows a GUID as the name.
+Compare the scope and the number of roles on each scope instead.
+26 | id-pruitthealth-demo-app | AI Gateway Models User | on aigw-pruitthealth-dev/workspaces/default
+27 | the person who runs the template | AI Gateway Models User | on aigw-pruitthealth-dev/workspaces/default
+28 | id-pruitthealth-demo-app | Storage Blob Data Contributor | on the container agent-memory
+29 | the person who runs the template | Storage Blob Data Reader | on the container agent-memory
+30 | aigw-pruitthealth-dev (its own identity) | Foundry User | on aif-pruitthealth-demo-dev
+31 | the person who runs the template | Foundry User | on aif-pruitthealth-demo-dev
+32 | id-pruitthealth-demo-deploy | Website Contributor | on app-pruitthealth-demo-dev
+
+Allowed replacements, only if Azure refuses quota
+=================================================
+- modelCapacity 50 or 30 instead of 100.
+- The model gpt-5.4 is itself the approved replacement for gpt-5.6-terra (version 2026-07-09), which
+  Azure refuses for this subscription at the moment. No validate, preview or deployment with it
+  before Microsoft has lifted the block. With gpt-5.6-terra, lines 11, 15 and 16 have the names
+  gpt-5.6-terra, gpt-5-6-terra and gpt-5-6-terra.
+
+Possible only after a new yes from the user
+===========================================
+- contentFilterName survey-text instead of Microsoft.DefaultV2 for line 11. It blocks less than the
+  default. It must already exist, so it is not possible in the first run.
+
+Not approved
+============
+- directFoundry=true. It would add one more role: id-pruitthealth-demo-app, Foundry User, on aif-pruitthealth-demo-dev.
+- Any other resource, role, size or region, a client secret, Claude, and deleting any Azure resource.
