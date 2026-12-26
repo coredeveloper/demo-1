@@ -429,7 +429,24 @@ export function RichText({ text }: { text: string }) {
   );
 }
 
-/** Minimal, escape-first markdown: bold / italic / inline code / bullets / breaks. */
+/** The steps by which lists, quotes and indented text move to the right. */
+const STEPS = ["", "pl-3", "pl-6", "pl-9", "pl-12"];
+
+/** A line that is a heading, a quote, a bullet or indented becomes a block. Null for all others. */
+function blockLite(line: string): string | null {
+  const [, indent, mark, rest] = /^([ \t]*)(#{1,6} |&gt;(?: |$)|[-*•] )?([^]*)$/.exec(line)!;
+  const text = rest.trim();
+  const level = Math.min(Math.floor(indent.length / 2), 3);
+  if (!mark) return text && level ? `<span class='block ${STEPS[level]}'>${text}</span>` : null;
+  if (mark.startsWith("#")) return `<span class='block font-semibold text-ph-ink'>${text}</span>`;
+  if (mark.startsWith("&")) {
+    const quote = blockLite(text) ?? (text || "<br/>");
+    return `<span class='block ${STEPS[level]}'><span class='block border-l-2 border-ph-gray-200 pl-2'>${quote}</span></span>`;
+  }
+  return `<span class='block ${STEPS[level + 1]}'>• ${text}</span>`;
+}
+
+/** Minimal, escape-first markdown: bold / italic / inline code / headings / quotes / nested bullets / breaks. */
 function mdLite(raw: string): string {
   const escaped = raw
     .replace(/&/g, "&amp;")
@@ -439,9 +456,10 @@ function mdLite(raw: string): string {
     .replace(/\*\*([^*]+)\*\*/g, "<strong class='text-ph-primary'>$1</strong>")
     .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,;:!?]|$)/g, "$1<em>$2</em>")
     .replace(/`([^`]+)`/g, "<code class='rounded bg-ph-gray-100 px-1 text-[11px]'>$1</code>")
-    .replace(/^[-•] (.+)\n?/gm, "<span class='block pl-3'>• $1</span>")
-    .replace(/\n\n/g, "<br/><br/>")
-    .replace(/\n/g, "<br/>");
+    .split("\n")
+    // A block ends its line itself.
+    .map((line, i, { length }) => blockLite(line) ?? (i < length - 1 ? `${line}<br/>` : line))
+    .join("");
 }
 
 function AssistantBubble({

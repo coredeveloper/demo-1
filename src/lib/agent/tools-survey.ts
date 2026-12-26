@@ -128,12 +128,11 @@ export const surveyTools = (surveys: Survey[]) => ({
 
   get_survey: tool({
     description:
-      "Full detail for one survey: every cited deficiency with F-tag, clinical category, scope-severity grade + CMS enforcement band, residents affected, plus POC status and drafted corrective actions. Set includeNarratives=true to get the full surveyor narrative per deficiency.",
+      "Full detail for one survey: every cited deficiency with F-tag, clinical category, scope-severity grade + CMS enforcement band, residents affected and the full surveyor narrative, plus POC status and drafted corrective actions.",
     inputSchema: z.object({
       surveyId: z.string(),
-      includeNarratives: z.boolean().optional(),
     }),
-    execute: async ({ surveyId, includeNarratives = false }) => {
+    execute: async ({ surveyId }) => {
       const s = getSurvey(surveyId.trim(), surveys);
       if (!s) return { error: `Unknown survey id: ${surveyId}` };
       const f = getFacility(s.facilityId);
@@ -160,9 +159,7 @@ export const surveyTools = (surveys: Survey[]) => ({
             grade: d.scopeSeverity,
             enforcementBand: band.label,
             enforcementAction: band.action,
-            narrative: includeNarratives
-              ? d.narrative
-              : d.narrative.slice(0, 160) + (d.narrative.length > 160 ? "…" : ""),
+            narrative: d.narrative,
           };
         }),
         draftedPocActivities: s.pocActivities.map((a) => ({

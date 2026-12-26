@@ -3,16 +3,20 @@
  */
 import { ManagedIdentityCredential } from "@azure/identity";
 
-let credential: ManagedIdentityCredential | undefined;
+/**
+ * The credential remembers its tokens. The start of the server and the routes are
+ * separate bundles with their own copy of this file, so they share it here.
+ */
+const shared = globalThis as typeof globalThis & { appCredential?: ManagedIdentityCredential };
 
 /** Created on first use, because `next build` runs without settings. */
 export function appCredential(): ManagedIdentityCredential {
-  if (!credential) {
+  if (!shared.appCredential) {
     const clientId = process.env.AZURE_CLIENT_ID;
     if (!clientId) throw new Error("AZURE_CLIENT_ID is not set");
-    credential = new ManagedIdentityCredential({ clientId });
+    shared.appCredential = new ManagedIdentityCredential({ clientId });
   }
-  return credential;
+  return shared.appCredential;
 }
 
 export async function tokenFor(scope: string): Promise<string> {

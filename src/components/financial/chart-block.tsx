@@ -32,21 +32,24 @@ const shortName = (label: unknown) =>
   String(label).replace(/ \[Illustrative\]$/, "").replace(/^PruittHealth(?=.* [—–-] ) ([—–-] )?/, "");
 
 /**
- * The two axes of a bar chart. Every bar shows its name, so names under bars are
- * turned and long ones are cut. The tooltip has the whole name.
+ * The two axes of a chart. Every bar and every point of a line shows its name, so names
+ * under them are turned and long ones are cut. The tooltip has the whole name.
  */
 const NUMBERS = { type: "number" } as const;
 const NAMES = { type: "category", dataKey: "label", interval: 0, tickFormatter: shortName } as const;
+const cutName = (label: unknown) => {
+  const name = shortName(label);
+  return name.length > 18 ? `${name.slice(0, 17).trimEnd()}…` : name;
+};
 const TURNED_NAMES = {
   ...NAMES,
   angle: -30,
   textAnchor: "end",
   height: 66,
-  tickFormatter: (label: unknown) => {
-    const name = shortName(label);
-    return name.length > 18 ? `${name.slice(0, 17).trimEnd()}…` : name;
-  },
+  tickFormatter: cutName,
 } as const;
+/** The chat window has room for so many turned names. A longer line shows every second or third one. */
+const MAX_NAMES = 9;
 
 export type ChartSpec = {
   type: "bar" | "line" | "doughnut" | "horizontalBar";
@@ -77,6 +80,7 @@ export function ChartBlock({ spec }: { spec: ChartSpec }) {
   const seriesKeys = spec.datasets.map((ds, d) => ds.label ?? `series-${d}`);
   const showLegend = seriesKeys.length > 1 || spec.type === "doughnut";
   const isHorizontal = spec.type === "horizontalBar";
+  const longestName = Math.max(0, ...spec.labels.map((label) => cutName(label).length));
 
   return (
     // Always as wide as the message. The fixed width is for a message whose text is very short.
@@ -104,9 +108,17 @@ export function ChartBlock({ spec }: { spec: ChartSpec }) {
               <Legend wrapperStyle={{ fontSize: 10 }} iconSize={8} />
             </PieChart>
           ) : spec.type === "line" ? (
-            <LineChart data={data} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
+            // The first point is at the number axis, so only a long name needs more room at the left.
+            <LineChart data={data} margin={{ top: 4, right: 4, left: Math.max(0, 5 * longestName - 64), bottom: 0 }}>
               <CartesianGrid stroke={GRID} vertical={false} />
-              <XAxis dataKey="label" tick={TICK} axisLine={false} tickLine={false} />
+              <XAxis
+                {...TURNED_NAMES}
+                height={Math.min(66, 18 + 3 * longestName)}
+                interval={Math.floor((spec.labels.length - 1) / MAX_NAMES)}
+                tick={TICK}
+                axisLine={false}
+                tickLine={false}
+              />
               <YAxis tick={TICK} axisLine={false} tickLine={false} />
               <Tooltip contentStyle={{ fontSize: 11, borderRadius: 8, borderColor: GRID }} />
               {showLegend && <Legend wrapperStyle={{ fontSize: 10 }} iconSize={8} />}
