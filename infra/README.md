@@ -100,9 +100,9 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 
 ## Values that you may change
 
-| Parameter | Test phase | Later | Note |
+| Parameter | Test phase | Now | Note |
 |---|---|---|---|
-| `dayCostLimitUsd` | 10.9 | 4.5 | Dollar limit a day in the gateway, for all callers together. In real money this is about $12, later about $5. Text, because of values like 0.01 |
+| `dayCostLimitUsd` | 10.9 | 4.5 | Dollar limit a day in the gateway, for all callers together. In real money this was about $12 in the test phase and is now about $5. Text, because of values like 0.01 |
 | `monthCostLimitUsd` | 54 | 54 | Dollar limit a month in the gateway. In real money this is about $60. The gateway counts with the global price of the model ($2.50 and $15 for a million tokens), but the price of our Data Zone deployment is 10% higher. So both values are the approved amount divided by 1.1, rounded down |
 | `modelCallsPerDay` | 600 | 250 | Limit in the app. 0 refuses every question |
 | `maxOutputTokens` | 8000 | | 4000 if the model quota is too small. Measured on 2026-12-26: Azure does not count this limit against the model quota |
@@ -129,7 +129,7 @@ Change `modelName` and `modelVersion`. Do it shortly after 00:00 UTC, because th
 If you change the model in the middle of a month, lower `monthCostLimitUsd` for the rest of the month:
 
 1. Read the amount already used in this month in the cost analysis of the resource group in the Azure portal. This is real money. For this pay-as-you-go subscription it can be up to 72 hours behind.
-2. Take $60, subtract this amount and also three times the day limit in real money ($12, later $5).
+2. Take $60, subtract this amount and also three times the day limit in real money ($5).
 3. Divide the result by 1.1 and write it into `monthCostLimitUsd`. Set it back to 54 on the first day of the next month.
 
 If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the same way for the rest of that day.
@@ -147,6 +147,11 @@ If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the sam
 - After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template does not accept the terms of Teams for you.
 - Changed limits need up to four minutes until they work. The money counted so far stays.
 - The preview cannot calculate values that Azure knows only after the creation. So it can show Modify for the app settings, the bot and the roles, although nothing changes.
+- For the full list of property changes, run the preview without `--result-format`. On 2026-12-26 it showed 20 lines with Modify and no other kind. Without a changed value in the file, only these differences are normal:
+  - `Delete` of a property that the template does not name, for example `endpoints`, `scope`, `currentCapacity`, `iconUrl` or a log category that is off. Azure filled these in itself and keeps them.
+  - `principalId`, the address of the bot and the app settings, because the preview shows the formula or no old value.
+  - `siteConfig` of the web app, because the preview does not read the old values. Compare them with `az webapp config show`.
+  - `deploymentEnvironment` of the Teams channel. The template does not set it.
 
 ## If something goes wrong
 
