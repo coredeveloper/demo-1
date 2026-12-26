@@ -11,7 +11,7 @@
     "webLocation": {
       "type": "string",
       "allowedValues": ["eastus2", "westus3"],
-      "metadata": { "description": "Region of the web app and its plan. westus3 only after the user said yes. See the quota check in README.md." }
+      "metadata": { "description": "Region of the web app and its plan. westus3 is in use, approved by the user on 2026-12-26, because the B1 quota in eastus2 is 0. See the quota check in README.md." }
     },
     "modelName": {
       "type": "string",
