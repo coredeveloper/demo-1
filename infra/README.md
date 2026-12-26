@@ -9,6 +9,7 @@ This repository is public. Never write an ID of a tenant, a subscription, an app
 | `main.json` | The template (ARM JSON). It creates the resource group and everything inside it |
 | `main.parameters.json` | The values that are live or will be live after the next run |
 | `approved-resources.txt` | The 32 approved resources and the allowed replacements |
+| `sign-in.sh` | Switches the sign-in for the web pages on and off. See "Sign-in for the web pages" |
 
 A question goes from the web chat or the Teams bot to the web app, then to Azure AI Gateway (the proxy), then to the model in Microsoft Foundry. The app signs in with its managed identity, an Azure identity without a password.
 
@@ -50,13 +51,14 @@ export MSYS_NO_PATHCONV=1; set -o pipefail
 P="<folder outside the repository>/local.parameters.json"
 mask() { sed -E -e 's/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/<id>/g' -e 's/[A-Za-z0-9._%+#-]+@[A-Za-z0-9.-]+/<mail>/g'; }
 bot() { az ad app list --filter "displayName eq 'app-pruitthealth-agent'" --query '[0].appId' -o tsv; }
+web() { az ad app list --filter "displayName eq 'app-pruitthealth-web'" --query '[0].appId' -o tsv; }
 ```
 
 Preview. It changes nothing:
 
 ```bash
 az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --template-file infra/main.json \
-  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" \
+  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" webAuthAppId="$(web)" \
   --result-format ResourceIdOnly --no-pretty-print --exclude-change-types Ignore NoChange 2>&1 | mask
 ```
 
@@ -68,7 +70,7 @@ Run, then look at the state and the results:
 
 ```bash
 az deployment sub create --name pruitthealth-demo-dev -l eastus2 --template-file infra/main.json \
-  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" \
+  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" webAuthAppId="$(web)" \
   --no-wait -o none 2>&1 | mask
 az deployment sub show --name pruitthealth-demo-dev --query properties.provisioningState -o tsv
 az deployment sub show --name pruitthealth-demo-dev --query properties.outputs.webAppUrl.value -o tsv
@@ -83,6 +85,7 @@ Static check with sample values. It works without MFA and does not ask the Azure
 ```bash
 az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --validation-level Template --template-file infra/main.json \
   --parameters @infra/main.parameters.json --parameters botAppId=00000000-0000-0000-0000-000000000000 \
+  webAuthAppId=00000000-0000-0000-0000-000000000000 \
   alertEmail=alert@example.com teamTag=sample costCenterTag=sample 2>&1 | mask
 ```
 
@@ -133,6 +136,38 @@ If you change the model in the middle of a month, lower `monthCostLimitUsd` for 
 3. Divide the result by 1.1 and write it into `monthCostLimitUsd`. Set it back to 54 on the first day of the next month.
 
 If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the same way for the rest of that day.
+
+## Sign-in for the web pages
+
+Prepared on 2026-12-26. It needs the yes of the user before somebody switches it on. Until then everybody can open the web pages.
+
+Azure App Service asks for the sign-in, in front of the app. The app has no code for it. There is no password: the registration `app-pruitthealth-web` in Microsoft Entra only receives the ID token of the person who signs in. Microsoft recommends a credential for apps that also need tokens for other services. This app needs only the answer to "who is it".
+
+```bash
+bash infra/sign-in.sh check   # shows what is there, changes nothing
+bash infra/sign-in.sh on      # creates what is missing, switches on, tests from outside
+bash infra/sign-in.sh off     # switches off, keeps the registration
+```
+
+`on` and `off` restart the web app and take about 3 minutes. They need `az login` with a second factor. They do not touch the app settings. If a test after `on` fails, the script switches the sign-in off again. A longer test from outside, without a question to the model: `node scripts/smoke/smoke.mjs --url https://<address> --only closed`.
+
+Who can enter:
+
+- Every account of our own Entra tenant, also the guests of this tenant. An account of another company gets an error page of Microsoft. Each person agrees once at the first sign-in.
+- Every service identity of the tenant that asks Entra for a token for this registration. GitHub Actions does this in the job `smoke` with `id-pruitthealth-demo-deploy`.
+
+A sign-in lasts 8 hours. After that the chat window asks the user to reload the page.
+
+What stays open:
+
+| Path | Why |
+|---|---|
+| `/api/messages` | Teams sends the messages for the bot there. The app checks the token of each message itself |
+| `/api/health` | The health check of App Service and the deployment read it. It shows only the state and the commit |
+
+Everything else is closed, also `/api/poc-draft`. A flow in Copilot Studio or Power Automate that calls it needs a token then.
+
+The template writes the same setting when it gets `webAuthAppId`. The commands above read it from Entra. Without the registration the value is empty, and then the template leaves the sign-in as it is, on or off. Use only `sign-in.sh off` to switch it off, and note that the next run with `webAuthAppId` switches it on again.
 
 ## Rules for every later run
 

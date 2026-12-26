@@ -64,6 +64,19 @@ Allowed replacements, only if Azure refuses quota
   before Microsoft has lifted the block. With gpt-5.6-terra, lines 11, 15 and 16 have the names
   gpt-5.6-terra, gpt-5-6-terra and gpt-5-6-terra.
 
+Waiting for the yes of the user: sign-in for the web pages
+==========================================================
+Prepared on 2026-12-26, not approved and not switched on. After the yes, move these lines up,
+write the date there and change the number of resources in this file and in README.md to 33.
+sign-in.sh creates or changes exactly this and nothing else:
+- Microsoft Entra: registration app-pruitthealth-web | one tenant, ID tokens on, access tokens
+  version 2, redirect address of the web app, address api://<its own ID>, no password, no API
+  permission
+- Microsoft Entra: service principal (enterprise application) app-pruitthealth-web
+- Azure: Microsoft.Web/sites/config | app-pruitthealth-demo-dev/authsettingsV2 | sign-in on, free
+  paths /api/messages and /api/health. main.json writes the same, but only with webAuthAppId
+- Microsoft Entra: each person agrees once at the first sign-in to show name and address
+
 Possible only after a new yes from the user
 ===========================================
 - contentFilterName survey-text instead of Microsoft.DefaultV2 for line 11. It blocks less than the

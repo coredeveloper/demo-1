@@ -1,0 +1,2 @@
+# With CRLF from a checkout on Windows, other shells cannot run them.
+*.sh text eol=lf

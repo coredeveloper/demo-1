@@ -24,11 +24,13 @@ function ipv6Caller(address: string): string {
 
 /**
  * The address that Azure App Service saw, for IPv6 its network. App Service
- * appends the address to X-Forwarded-For, so only the last entry can be
- * trusted. Earlier entries come from the caller.
+ * always overwrites Client-IP. It also appends the address to X-Forwarded-For,
+ * but the sign-in in front of the app can add its own address there. Without
+ * Client-IP only the last entry can be trusted, earlier ones come from the caller.
  */
 export function clientIp(req: Request): string {
-  const last = req.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() ?? "";
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",").at(-1);
+  const last = (req.headers.get("client-ip") ?? forwarded ?? "").trim();
   // "203.0.113.7:51234" or "[2001:db8::1]:51234"
   const match = last.match(/^\[(.+)\](?::\d+)?$/) ?? last.match(/^([\d.]+):\d+$/);
   const address = match ? match[1] : last;

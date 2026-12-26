@@ -19,6 +19,7 @@ import type { UIMessage } from "ai";
 import { Check, ExternalLink, Link2, Send, Sparkles, X } from "lucide-react";
 import { userMessageFor } from "@/lib/agent/errors";
 import {
+  appFetch,
   chatRequest,
   isWebId,
   newQuestion,
@@ -90,6 +91,7 @@ function Dock({ webId }: { webId: string }) {
       new DefaultChatTransport({
         api: "/api/agent",
         body: { threadKey: `web-${webId}` },
+        fetch: appFetch,
         prepareSendMessagesRequest: chatRequest,
       }),
     [webId],

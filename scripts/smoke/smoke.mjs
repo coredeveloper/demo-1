@@ -4,21 +4,27 @@
  *
  *   node scripts/smoke/smoke.mjs --url <address> --level quick|full
  *        [--commit <sha>] [--gap <seconds>] [--patience <seconds>] [--json <file>]
- *   node scripts/smoke/smoke.mjs --url <address> --only rate-limit
+ *   node scripts/smoke/smoke.mjs --url <address> --only rate-limit|closed
  *   node scripts/smoke/smoke.mjs --self-test        (GitHub Actions only)
  *
  * quick asks one question, full asks every question in questions.json. The
  * questions cost money, so there are never more than 16 in one run.
+ * When the app asks for a sign-in, SMOKE_TOKEN in the environment needs an access
+ * token. Then the script also tests that everything is closed without it. --only
+ * closed tests just that, without a token and without a question.
  * A page has 20 seconds (--patience). If it is too slow or the connection breaks,
  * it gets one second try, and the log says so. A question never gets one.
  * Exit codes: 0 passed, 1 failed, 2 stopped by a usage limit.
  */
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, randomInt, randomUUID, sign } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import http, { createServer } from "node:http";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { buffer } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -30,6 +36,28 @@ export const MAX_QUESTIONS = 16;
 /** Waiting times when the server does not send Retry-After. */
 const REQUEST_LIMIT_WAIT_S = 600;
 const BUSY_WAIT_S = 60;
+
+/** Open also with the sign-in, because Teams and the deployment call them. */
+const FREE_PATHS = ["/api/messages", "/api/health"];
+/** Other spellings of the free paths. None of them may lead to something else. */
+const TRICKS = [
+  "/API/MESSAGES",
+  "/Api/Health",
+  "/api/messages/",
+  "/api/health/",
+  "/api/messages/agent",
+  "/api/healthy",
+  "/api/health/../agent",
+  "/api/health/../../financial",
+  "/api/health/%2e%2e/%2e%2e/financial",
+  "/api/messages%2f..%2f..%2ffinancial",
+  "/api/messages/..%5c..%5cfinancial",
+  "/api/health;/../../financial",
+  "/api/health/../../samples/fleming-island-f0677.pdf",
+  "//financial",
+  "/financial?/api/health",
+  "/financial%3f/api/health",
+];
 
 /** The server or the connection was not ready. Says nothing about the page itself. */
 const NOT_READY_STATUS = [502, 503, 504];
@@ -337,6 +365,7 @@ const NAMES = {
   T16: "pairing without Teams",
   T17: "Teams endpoint without a licence",
   T23: "request limit with a forged address",
+  T24: "closed without a sign-in",
 };
 
 const waitFrom = (res, fallback) => {
@@ -345,8 +374,9 @@ const waitFrom = (res, fallback) => {
 };
 
 class Run {
-  constructor({ url, commit, gap, patience }) {
-    this.url = url.replace(/\/+$/, "");
+  constructor({ url, commit, gap, patience, token }) {
+    this.url = new URL(url).origin;
+    this.token = token;
     this.commit = commit;
     this.gap = gap;
     this.patience = patience;
@@ -357,22 +387,45 @@ class Run {
     this.stopped = null;
   }
 
+  /** The free paths never get the token: the app itself checks the token of Teams there. */
   async request(route, init = {}) {
-    return fetch(this.url + route, { signal: AbortSignal.timeout(60_000), ...init });
+    const headers = new Headers(init.headers);
+    if (this.token && !FREE_PATHS.includes(route)) headers.set("authorization", `Bearer ${this.token}`);
+    return fetch(this.url + route, { signal: AbortSignal.timeout(60_000), ...init, headers });
+  }
+
+  async page(route) {
+    const res = await this.request(route, { signal: AbortSignal.timeout(this.patience * 1000) });
+    return { res, body: Buffer.from(await res.arrayBuffer()) };
+  }
+
+  /** Without a token and a redirect, and with the path as it is written. fetch would clean it up. */
+  async stranger(method, route, content = "") {
+    const req = (this.url.startsWith("https:") ? https : http).request(this.url, {
+      method,
+      path: route,
+      headers: content ? { "content-type": "application/json", "content-length": content.length } : {},
+      signal: AbortSignal.timeout(this.patience * 1000),
+    });
+    req.end(content);
+    const [res] = await once(req, "response");
+    const headers = new Headers(res.headers.location ? { location: res.headers.location } : {});
+    return { res: { status: res.statusCode, headers }, body: await buffer(res) };
   }
 
   /** A page or a file with its content. Only a slow server or a broken connection gets a second try. */
-  async load(route) {
+  async load(route, send = () => this.page(route)) {
     for (let attempt = 1; ; attempt++) {
       let reason;
       try {
-        const res = await this.request(route, { signal: AbortSignal.timeout(this.patience * 1000) });
-        const body = Buffer.from(await res.arrayBuffer());
+        const { res, body } = await send();
         if (attempt === 2 || !NOT_READY_STATUS.includes(res.status)) return { res, body };
         reason = `status ${res.status}`;
       } catch (e) {
-        const isLate = e.name === "TimeoutError";
-        reason = isLate ? `no answer in ${this.patience} seconds` : (e.cause?.code ?? e.cause?.message ?? e.message);
+        const isLate = [e.name, e.cause?.name].includes("TimeoutError");
+        reason = isLate
+          ? `no answer in ${this.patience} seconds`
+          : (e.cause?.code ?? e.cause?.message ?? e.code ?? e.message);
         if (attempt === 2 || !(isLate || NOT_READY_CODES.includes(reason))) throw new Error(`${route}: ${reason}`);
       }
       console.log(`      second try for ${route}: ${reason}`);
@@ -495,7 +548,9 @@ class Run {
         return { body: Buffer.alloc(0) };
       });
       if (!res) return body;
-      if (res.status !== 200) findings.push(`${route}: status ${res.status}`);
+      const { origin, host } = new URL(res.url);
+      if (origin !== this.url) findings.push(`${route}: leads to ${host}, SMOKE_TOKEN is missing or not accepted`);
+      else if (res.status !== 200) findings.push(`${route}: status ${res.status}`);
       else if (!(res.headers.get("content-type") ?? "").includes(type)) {
         findings.push(`${route}: type ${res.headers.get("content-type")}`);
       } else if (body.length === 0) findings.push(`${route}: empty`);
@@ -513,8 +568,45 @@ class Run {
     if (!survey.toString("utf8").includes(`>${facility}<`)) findings.push(`${surveyRoute}: does not show "${facility}"`);
     if (pdf.subarray(0, 5).toString("latin1") !== "%PDF-") findings.push("the PDF is not a PDF");
     const asset = home.toString("utf8").match(/\/_next\/static\/[^"'\\\s?]+\.js/);
-    if (asset) await load(asset[0], "javascript");
+    if (asset) await load((this.asset = asset[0]), "javascript");
     else findings.push("/ names no file under /_next/static");
+    return findings;
+  }
+
+  async closed() {
+    const findings = [];
+    const pathIn = ({ headers }) => (headers.get("location") ?? "").replace(this.url, "");
+    const isClosed = ({ res, body }) =>
+      !body.includes("/_next/") &&
+      ([401, 403].includes(res.status) ||
+        (res.status >= 300 &&
+          res.status < 400 &&
+          /^(https:\/\/login\.(microsoftonline\.com|windows\.net)|\/\.auth\/login\/aad)[/?]/.test(`${pathIn(res)}/`)));
+    // An error page or the way back to the free path shows nothing.
+    const isHarmless = ({ res }) =>
+      [400, 404, 405].includes(res.status) || (res.status >= 300 && res.status < 400 && FREE_PATHS.includes(pathIn(res)));
+
+    const closed = [
+      ...["/", "/surveys", "/financial", QUESTIONS.surveyPage.route, "/samples/fleming-island-f0677.pdf"],
+      this.asset ?? "/_next/static/chunks/main.js",
+      ...["/api/agent", "/api/pair", "/api/poc-draft"],
+    ].map((route) => ["GET", route]);
+    // An open app would answer 400 here and not ask the model.
+    for (const route of ["/api/agent", "/api/pair", "/api/poc-draft"]) closed.push(["POST", route, "{}"]);
+
+    const look = async (method, route, content, isRight) => {
+      try {
+        const answer = await this.load(route, () => this.stranger(method, route, content));
+        if (!isRight(answer)) findings.push(`${method} ${route}: open, status ${answer.res.status}`);
+        else if (!isClosed(answer)) console.log(`      ${route}: status ${answer.res.status}, shows nothing`);
+      } catch (e) {
+        findings.push(`${method} ${e.message}`);
+      }
+    };
+    await Promise.all([
+      ...closed.map(([method, route, content]) => look(method, route, content, isClosed)),
+      ...TRICKS.map((route) => look("GET", route, "", (answer) => isClosed(answer) || isHarmless(answer))),
+    ]);
     return findings;
   }
 
@@ -571,6 +663,7 @@ class Run {
     await this.test("T5", () => this.version());
     await this.test("T6", () => this.pages());
     await this.test("T17", () => this.teamsEndpoint());
+    if (this.token) await this.test("T24", () => this.closed());
     await this.streaming(full);
   }
 
@@ -643,7 +736,10 @@ class Run {
     const statuses = [];
     for (let i = 1; i <= 31; i++) {
       const forged = Array.from({ length: 4 }, () => randomInt(1, 255)).join(".");
-      const res = await this.request("/api/agent", { method: "POST", headers: { "x-forwarded-for": forged } });
+      const res = await this.request("/api/agent", {
+        method: "POST",
+        headers: { "x-forwarded-for": forged, "client-ip": forged },
+      });
       await res.body?.cancel();
       statuses.push(res.status);
       if (res.status === 429 && i < 31) {
@@ -722,8 +818,14 @@ const FAKE_ANSWERS = {
   "last-3": (_, memory) => (/Hospice/.test(memory) ? "Hospice has 13 locations." : "Which service line do you mean?"),
 };
 
-/** Behaves like the deployed app, in the stream format of ai 7.0.58, with one fault if wanted. */
+const FAKE_TOKEN = "made-up-token";
+
+/**
+ * Behaves like the deployed app, in the stream format of ai 7.0.58, with one fault
+ * if wanted. With a fault that starts with "sign-in", it wants the token like Azure.
+ */
 export async function startFakeServer(fault = "none") {
+  const asksForSignIn = fault.startsWith("sign-in");
   const threads = new Map();
   let agentRequests = 0;
   /** So many requests for the page /financial never get an answer. */
@@ -740,6 +842,7 @@ export async function startFakeServer(fault = "none") {
       return reply(400, { error: "invalid body" });
     }
     const { messages, threadKey } = input;
+    if (!messages?.length) return reply(400, { error: "no question" });
     if (threadKey !== undefined && !/^web-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadKey)) {
       return reply(400, { error: "invalid thread key" });
     }
@@ -800,7 +903,20 @@ export async function startFakeServer(fault = "none") {
       res.writeHead(status, { "content-type": isText ? "text/html" : "application/json", ...headers });
       res.end(isText ? content : JSON.stringify(content));
     };
-    const route = `${req.method} ${req.url}`;
+    // Azure cleans the path before it compares it.
+    const cleaned = asksForSignIn
+      ? path.posix.normalize(decodeURIComponent(req.url.split("?")[0]).replaceAll("\\", "/").replaceAll(";", ""))
+      : req.url;
+    const route = `${req.method} ${cleaned}`;
+    const isFree =
+      FREE_PATHS.includes(cleaned) ||
+      (fault === "sign-in-free-beginning" && FREE_PATHS.some((free) => req.url.startsWith(free))) ||
+      (fault === "sign-in-open-page" && route === "GET /financial");
+    if (asksForSignIn && !isFree && req.headers.authorization !== `Bearer ${FAKE_TOKEN}`) {
+      if (req.method === "POST") reply(401, "You do not have permission to view this directory or page.");
+      else reply(302, "", { location: `https://login.microsoftonline.com/made-up/oauth2/v2.0/authorize` });
+      return;
+    }
     if (route === "GET /financial" && hanging-- > 0) return;
     if (route === "GET /financial" && fault === "status-500") reply(500, "broken");
     else if (route === "GET /api/health") reply(200, { status: "ok", commit: fault === "old-commit" ? "b".repeat(40) : COMMIT });
@@ -810,7 +926,8 @@ export async function startFakeServer(fault = "none") {
     else if (route === "GET /samples/fleming-island-f0677.pdf") reply(200, "%PDF-1.7", { "content-type": "application/pdf" });
     else if (route === "GET /api/messages") reply(200, { endpoint: "fake", configured: true, outboundAuth: "ok" });
     else if (route === "POST /api/messages") {
-      if (body === "{") reply(400, "invalid activity payload");
+      if (req.headers.authorization === `Bearer ${FAKE_TOKEN}`) reply(500, "the token of the test came here");
+      else if (body === "{") reply(400, "invalid activity payload");
       else reply(401, "unauthorized");
     } else if (route === "POST /api/pair") reply(200, { code: "ABC234", ttlSeconds: 600, instruction: "fake" });
     else if (route === "GET /api/pair") reply(req.headers["x-web-id"] ? 200 : 400, { paired: false });
@@ -845,6 +962,11 @@ const SELF_TESTS = [
   ["a page that hangs once", "hangs-once", IMPATIENT, 0, [], 1, ["/financial"]],
   ['planted fault "hanging page"', "hangs-always", IMPATIENT, 1, ["T6"], 1, ["/financial"]],
   ['planted fault "page with status 500"', "status-500", IMPATIENT, 1, ["T6"], 1],
+  ["healthy server with a sign-in", "sign-in", IMPATIENT, 0, [], 1],
+  ["healthy server with a sign-in, only from outside", "sign-in", ["--only", "closed"], 0, [], 0],
+  ['planted fault "one page is open"', "sign-in-open-page", IMPATIENT, 1, ["T24"], 1],
+  ['planted fault "free by the beginning of the path"', "sign-in-free-beginning", IMPATIENT, 1, ["T24"], 1],
+  ['planted fault "no sign-in at all"', "none", ["--only", "closed"], 1, ["T24"], 0],
 ];
 
 /** Runs this script as its own process against a fake server for each case. */
@@ -854,7 +976,9 @@ async function selfTest() {
     SELF_TESTS.map(async ([name, fault, args, exitCode, failed, questions, repeated = []], i) => {
       const server = await startFakeServer(fault);
       const json = path.join(folder, `${i}.json`);
-      const child = spawn(process.execPath, [FILE, "--url", server.url, "--gap", "0", "--json", json, ...args]);
+      const child = spawn(process.execPath, [FILE, "--url", server.url, "--gap", "0", "--json", json, ...args], {
+        env: { ...process.env, SMOKE_TOKEN: fault.startsWith("sign-in") && !args.includes("closed") ? FAKE_TOKEN : "" },
+      });
       let output = "";
       child.stdout.on("data", (bytes) => (output += bytes));
       child.stderr.on("data", (bytes) => (output += bytes));
@@ -906,15 +1030,15 @@ function options() {
     return values;
   }
   if (!/^https?:\/\/[^/]+\/?$/.test(values.url ?? "")) throw new Error("--url needs an address like https://host");
-  if (values.only === undefined ? !["quick", "full"].includes(values.level) : values.only !== "rate-limit") {
-    throw new Error("use --level quick, --level full or --only rate-limit");
+  if (values.only === undefined ? !["quick", "full"].includes(values.level) : !["rate-limit", "closed"].includes(values.only)) {
+    throw new Error("use --level quick, --level full, --only rate-limit or --only closed");
   }
   if (values.commit !== undefined && !/^[0-9a-f]{7,40}$/.test(values.commit)) throw new Error("--commit needs a commit hash");
   const gap = Number(values.gap);
   if (!(gap >= 0)) throw new Error("--gap needs seconds");
   const patience = Number(values.patience);
   if (!(patience > 0)) throw new Error("--patience needs seconds");
-  return { ...values, gap, patience };
+  return { ...values, gap, patience, token: process.env.SMOKE_TOKEN };
 }
 
 async function main() {
@@ -930,7 +1054,8 @@ async function main() {
   const run = new Run(chosen);
   console.log(`${chosen.only ?? chosen.level} test of ${run.url}`);
   const result = await run.start(async () => {
-    if (chosen.only) await run.test("T23", () => run.requestLimit());
+    if (chosen.only === "closed") await run.test("T24", () => run.closed());
+    else if (chosen.only) await run.test("T23", () => run.requestLimit());
     else if (chosen.level === "full") await run.full();
     else await run.quick();
   });
