@@ -321,8 +321,8 @@ check("the template writes the same setting as the script", () => {
       .replace("[format('https://login.microsoftonline.com/{0}/v2.0', tenant().tenantId)]", `https://login.microsoftonline.com/${TENANT}/v2.0`)
       .replace("[parameters('webAuthAppId')]", WEB),
   );
-  assert.deepEqual(properties, switchedOn.setting.properties);
   assert.deepEqual(properties.globalValidation.excludedPaths, ["/api/messages", "/api/health"]);
+  assert.deepEqual(properties, switchedOn.setting.properties);
 
   assert.equal(template.parameters.webAuthAppId.type, "securestring");
   assert.equal(template.parameters.webAuthAppId.defaultValue, "", "works without the sign-in");
