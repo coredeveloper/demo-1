@@ -93,7 +93,7 @@ az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --validation-l
 3. Set `deployBudget` to `false` in `main.parameters.json`, because the budget now exists. Commit it.
 4. Add the trust rule to the Entra app, so that the bot can sign in with the identity of the app.
 5. Send small streamed calls until the gateway answers 403 with `LLM cost quota is exceeded`.
-6. Test the month limit in the same way with `monthCostLimitUsd=0.01` and the normal day limit. Wait two minutes after the run. The money counted so far stays, so the next small call must get 403.
+6. Test the month limit in the same way with `monthCostLimitUsd=0.01` and the normal day limit. Wait four minutes after the run. The money counted so far stays, so the next small call must get 403. On 2026-12-26 a call two minutes after the run still passed, and the next one after three and a half minutes got 403.
 7. Run again with the values of the file.
 
 The first run and all later runs use the same content filter, `Microsoft.DefaultV2`.
@@ -103,9 +103,9 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 | Parameter | Test phase | Later | Note |
 |---|---|---|---|
 | `dayCostLimitUsd` | 12 | 5 | Dollar limit a day in the gateway, for all callers together. Text, because of values like 0.01 |
-| `monthCostLimitUsd` | 60 | 60 | Dollar limit a month in the gateway |
+| `monthCostLimitUsd` | 60 | 60 | Dollar limit a month in the gateway. The gateway counts with the global price of the model ($2.50 and $15 for a million tokens). The price of our Data Zone deployment is 10% higher, so the bill can be 10% above both limits |
 | `modelCallsPerDay` | 600 | 250 | Limit in the app. 0 refuses every question |
-| `maxOutputTokens` | 8000 | | 4000 if the model quota is too small |
+| `maxOutputTokens` | 8000 | | 4000 if the model quota is too small. Measured on 2026-12-26: Azure does not count this limit against the model quota |
 | `reasoningEffort` | low | | `medium` if the answers are too weak |
 | `modelCapacity` | 100 | | 50 or 30 if Azure refuses 100 |
 | `modelName`, `modelVersion` | `gpt-5.4`, `2026-03-05` | | Always change both together. The first choice was `gpt-5.6-terra`, `2026-07-09`. Azure refuses it for this subscription at the moment. Do not run validate, a preview or a deployment with it before Microsoft has lifted the block. The static check is allowed. Read "Change of the model" first |
@@ -137,9 +137,9 @@ If you change the model in the middle of a month, set `monthCostLimitUsd` to 60 
 - Create the GitHub environment `azure-dev` with the branch rule `azure/dev` before you set the variable `AZURE_DEPLOY`. The deploy identity has rights only on this web app, but it can read the app settings there, and the code that it deploys runs with the identity of the app. The branch rule is the protection.
 - The shared keys of the log workspace are switched off. The preview does not show this. Read `features.disableLocalAuth` of the workspace back after the run. It must be `true`. After the first run, check that the logs of the web app arrive.
 - Each run writes the complete list of app settings and all tags. Something that somebody added by hand in the portal is lost. Add it to the template instead.
-- A run can restart the web app. Do not run it during a demo.
+- A run can restart the web app. Do not run it during a demo. The first runs took 7 to 12 minutes, almost all of it for the Foundry resource. The model answers during that time.
 - After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template does not accept the terms of Teams for you.
-- Changed limits need about a minute until they work. The money counted so far stays.
+- Changed limits need up to four minutes until they work. The money counted so far stays.
 - The preview cannot calculate values that Azure knows only after the creation. So it can show Modify for the app settings, the bot and the roles, although nothing changes.
 
 ## If something goes wrong
