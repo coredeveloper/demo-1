@@ -51,18 +51,17 @@ export MSYS_NO_PATHCONV=1; set -o pipefail
 P="<folder outside the repository>/local.parameters.json"
 mask() { sed -E -e 's/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/<id>/g' -e 's/[A-Za-z0-9._%+#-]+@[A-Za-z0-9.-]+/<mail>/g'; }
 bot() { az ad app list --filter "displayName eq 'app-pruitthealth-agent'" --query '[0].appId' -o tsv; }
-web() { az ad app list --filter "displayName eq 'app-pruitthealth-web'" --query '[0].appId' -o tsv; }
 ```
 
 Preview. It changes nothing:
 
 ```bash
 az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --template-file infra/main.json \
-  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" webAuthAppId="$(web)" \
+  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" \
   --result-format ResourceIdOnly --no-pretty-print --exclude-change-types Ignore NoChange 2>&1 | mask
 ```
 
-Go on only if every line is Create, Deploy, Modify or Unsupported and is in `approved-resources.txt`. Stop if you see Delete.
+Go on only if every line is Create, Deploy, Modify or Unsupported and is in the approved part of `approved-resources.txt`. Stop if you see Delete.
 
 A preview without errors does not prove that the run will work. It does not check the limits of the gateway, the bot, the runtime of the web app or the quota for the plan. Check these after the run. It also hides empty lists, so it never shows `counterKey`.
 
@@ -70,7 +69,7 @@ Run, then look at the state and the results:
 
 ```bash
 az deployment sub create --name pruitthealth-demo-dev -l eastus2 --template-file infra/main.json \
-  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" webAuthAppId="$(web)" \
+  --parameters @infra/main.parameters.json --parameters "@$P" --parameters botAppId="$(bot)" \
   --no-wait -o none 2>&1 | mask
 az deployment sub show --name pruitthealth-demo-dev --query properties.provisioningState -o tsv
 az deployment sub show --name pruitthealth-demo-dev --query properties.outputs.webAppUrl.value -o tsv
@@ -141,7 +140,9 @@ If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the sam
 
 Prepared on 2026-12-26. It needs the yes of the user before somebody switches it on. Until then everybody can open the web pages.
 
-Azure App Service asks for the sign-in, in front of the app. The app has no code for it. There is no password: the registration `app-pruitthealth-web` in Microsoft Entra only receives the ID token of the person who signs in. Microsoft recommends a credential for apps that also need tokens for other services. This app needs only the answer to "who is it".
+Azure App Service asks for the sign-in, in front of the app. The app has no code for it. There is no password: the registration `app-pruitthealth-web` in Microsoft Entra only receives the ID token of the person who signs in. Without a credential, App Service uses the OAuth 2.0 implicit flow. Microsoft does not recommend this flow. This demo uses it because it needs no password and no new app setting. The alternative without a password is a managed identity as the credential (app setting `OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID`).
+
+First deploy this version of the app to `azure/dev`, then switch the sign-in on. Older versions do not say when a sign-in has ended, and they could count all visitors as one.
 
 ```bash
 bash infra/sign-in.sh check   # shows what is there, changes nothing
@@ -153,8 +154,8 @@ bash infra/sign-in.sh off     # switches off, keeps the registration
 
 Who can enter:
 
-- Every account of our own Entra tenant, also the guests of this tenant. An account of another company gets an error page of Microsoft. Each person agrees once at the first sign-in.
-- Every service identity of the tenant that asks Entra for a token for this registration. GitHub Actions does this in the job `smoke` with `id-pruitthealth-demo-deploy`.
+- Every account of our own Entra tenant, also the guests of this tenant. Every member can invite guests. Any other account gets an error page of Microsoft. Each person agrees once at the first sign-in.
+- Every app and service identity of the tenant that asks Entra for a token for this registration. It needs no permission for that. GitHub Actions does this in the job `smoke` with `id-pruitthealth-demo-deploy`.
 
 A sign-in lasts 8 hours. After that the chat window asks the user to reload the page.
 
@@ -167,7 +168,11 @@ What stays open:
 
 Everything else is closed, also `/api/poc-draft`. A flow in Copilot Studio or Power Automate that calls it needs a token then.
 
-The template writes the same setting when it gets `webAuthAppId`. The commands above read it from Entra. Without the registration the value is empty, and then the template leaves the sign-in as it is, on or off. Use only `sign-in.sh off` to switch it off, and note that the next run with `webAuthAppId` switches it on again.
+The commands for the template above do not name `webAuthAppId`, and then the template leaves the sign-in as it is, on or off. With `webAuthAppId` the template writes the same setting as the script, but it does not test it. Use it only to create the web app again, after the yes and after `on` has worked once. Add it at the end of the parameters:
+
+```bash
+webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" --query '[].appId' -o tsv)"
+```
 
 ## Rules for every later run
 

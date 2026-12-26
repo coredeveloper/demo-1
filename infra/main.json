@@ -72,6 +72,7 @@
     "webAuthAppId": {
       "type": "securestring",
       "defaultValue": "",
+      "maxLength": 36,
       "metadata": { "description": "App ID of the Entra app of the web sign-in. Give it on the command line like botAppId. Empty: the template leaves the sign-in of the web app as it is, on or off." }
     },
     "deployBudget": {

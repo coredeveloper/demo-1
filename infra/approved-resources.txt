@@ -71,11 +71,15 @@ write the date there and change the number of resources in this file and in READ
 sign-in.sh creates or changes exactly this and nothing else:
 - Microsoft Entra: registration app-pruitthealth-web | one tenant, ID tokens on, access tokens
   version 2, redirect address of the web app, address api://<its own ID>, no password, no API
-  permission
+  permission. Without a password the sign-in uses the implicit flow, which Microsoft does not recommend
 - Microsoft Entra: service principal (enterprise application) app-pruitthealth-web
 - Azure: Microsoft.Web/sites/config | app-pruitthealth-demo-dev/authsettingsV2 | sign-in on, free
   paths /api/messages and /api/health. main.json writes the same, but only with webAuthAppId
-- Microsoft Entra: each person agrees once at the first sign-in to show name and address
+What follows from it:
+- Each person agrees once at the first sign-in to show name and address.
+- Who can enter: every account of our tenant with its guests, and every app or service identity of
+  the tenant. Every member can invite guests. GitHub Actions enters with id-pruitthealth-demo-deploy
+  to test the app.
 
 Possible only after a new yes from the user
 ===========================================

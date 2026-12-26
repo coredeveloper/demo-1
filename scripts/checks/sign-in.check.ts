@@ -32,7 +32,7 @@ const ANY_ID = /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/i;
 /* ── the fake Azure ────────────────────────────────────────────────── */
 
 type State = {
-  registration: null | { redirects: string; idTokens: boolean; uri: string };
+  registration: null | { redirects: string; idTokens: boolean; uri: string; passwords?: number };
   principal: string; // empty: there is none
   setting: { properties: Record<string, unknown> };
   /** So many requests for "/" still come from the server before the last change. */
@@ -75,7 +75,7 @@ function az() {
   const command = args.slice(0, args.findIndex((a) => a.startsWith("-"))).join(" ");
   state.commands.push(args.join(" "));
   const reg = state.registration;
-  const line = () => [WEB, "AzureADMyOrg", reg.idTokens, false, 2, reg.uri, reg.redirects, 0].join("|");
+  const line = () => [WEB, "AzureADMyOrg", reg.idTokens, false, 2, reg.uri, reg.redirects, reg.passwords ?? 0].join("|");
   if (command === "account show") return finish(TENANT);
   if (command === "resource show") return finish(HOST + " Running");
   if (command === "ad app list") return finish(reg ? line() : "");
@@ -87,7 +87,8 @@ function az() {
     const g = p.globalValidation ?? {};
     return finish([p.platform.enabled, aad?.registration.clientId ?? null, g.requireAuthentication ?? null,
       g.unauthenticatedClientAction ?? null, g.redirectToProvider ?? null, [...(g.excludedPaths ?? [])].sort().join(" "),
-      aad?.registration.openIdIssuer ?? null, (aad?.login.loginParameters ?? []).join(" ")].join("|"));
+      aad?.registration.openIdIssuer ?? null, (aad?.login.loginParameters ?? []).join(" "),
+      [p.identityProviders?.google, aad?.validation?.allowedAudiences?.[0], p.login?.allowedExternalRedirectUrls?.[0]].filter(Boolean).length].join("|"));
   }
   if (command === "rest" && state.fault === "no second factor") {
     state.changes.push("refused");
@@ -137,8 +138,11 @@ function curl() {
     return answer(302, "", login);
   }
   if (active && state.fault === "token of Teams refused" && bearer) return answer(401, "");
+  const changed = state.changes.length > 0;
+  if (state.fault === "app down before" && !changed) return answer(502, "bad gateway");
+  const signedIn = state.fault === "bot failed before" && !changed ? "failed" : "ok";
   if (route === "/api/health") return answer(200, '{"status":"ok"}');
-  if (route === "/api/messages") return post ? answer(401, "unauthorized") : answer(200, '{"configured":true,"outboundAuth":"ok"}');
+  if (route === "/api/messages") return post ? answer(401, "unauthorized") : answer(200, '{"configured":true,"outboundAuth":"' + signedIn + '"}');
   if (route.startsWith("/api/")) return answer(400, '{"error":"no"}');
   return answer(200, "<html>a page\nwith two lines</html>");
 }
@@ -221,6 +225,7 @@ check("on creates the registration without a password and switches the sign-in o
   for (const part of ["created the registration", "created the service principal", "sign-in.sh off"]) {
     assert.ok(output.includes(part), part);
   }
+  assert.doesNotMatch(output, /az ad app delete/, "without the registration nobody could sign in");
   switchedOn = after;
 });
 
@@ -307,7 +312,70 @@ check("wrong values of the registration and of the setting are corrected", () =>
   assert.deepEqual(after.setting, switchedOn.setting);
 });
 
-/* ── the template ──────────────────────────────────────────────────── */
+check("another provider, audience or redirect address is seen and removed", () => {
+  const google = structuredClone(switchedOn);
+  (google.setting.properties.identityProviders as Record<string, unknown>).google = { registration: { clientId: "x" } };
+  const audience = structuredClone(switchedOn);
+  const { azureActiveDirectory } = audience.setting.properties.identityProviders as Record<string, Record<string, unknown>>;
+  azureActiveDirectory.validation = { allowedAudiences: ["https://other.example"] };
+  const redirect = structuredClone(switchedOn);
+  redirect.setting.properties.login = { allowedExternalRedirectUrls: ["https://other.example"] };
+  for (const state of [google, audience, redirect]) {
+    assert.match(run(state, "check").output, /on, but some values are different or were added/);
+    const { code, output, after } = run(state, "on");
+    assert.equal(code, 0, output);
+    assert.deepEqual(after.changes, ["rest put"]);
+    assert.deepEqual(after.setting, switchedOn.setting);
+  }
+});
+
+check("a registration with a password is not used", () => {
+  const registration = { ...switchedOn.registration!, passwords: 1 };
+  const { code, output, after } = run({ ...fresh(), registration, principal: "true|false" }, "on");
+  assert.equal(code, 1, output);
+  assert.deepEqual(after.changes, []);
+  assert.match(output, /check that you know its owner/);
+});
+
+check("a bot that works again after the restart is no failure", () => {
+  const { code, output } = run(fresh("bot failed before"), "on");
+  assert.equal(code, 0, output);
+});
+
+check("off works for an app that does not answer", () => {
+  const { code, output, after } = run({ ...switchedOn, fault: "app down before" }, "off");
+  assert.equal(code, 0, output);
+  assert.equal(isOn(after), false);
+});
+
+check("a second on waits when the server from before still answers", () => {
+  const { code, output, after } = run({ ...switchedOn, old: 6, wasOn: false }, "on");
+  assert.equal(code, 0, output);
+  assert.deepEqual(after.changes, []);
+});
+
+check("a refused correction does not say that the sign-in is off", () => {
+  const state = structuredClone({ ...switchedOn, fault: "no second factor" });
+  (state.setting.properties.globalValidation as { excludedPaths: string[] }).excludedPaths.push("/financial");
+  const { code, output } = run(state, "on");
+  assert.equal(code, 1, output);
+  assert.match(output, /^NOT CORRECTED\. [\s\S]*The sign-in is still on/m);
+  assert.doesNotMatch(output, /NOT ON/);
+});
+
+/* ── the pipeline and the template ─────────────────────────────────── */
+
+check("the public log of the smoke test shows no message of az", () => {
+  const smoke = readFileSync(inRoot(".github/workflows/azure-dev.yml"), "utf8").split("\n  smoke:")[1];
+  assert.equal(smoke.match(/=\$\(az /g)?.length, 2);
+  assert.equal(smoke.match(/2>\/dev\/null\) \|\|/g)?.length, 2);
+});
+
+check("the normal commands for the template leave the sign-in as it is", () => {
+  const commands = readFileSync(inRoot("infra/README.md"), "utf8").split("\n").filter((line) => line.includes('"@$P"'));
+  assert.equal(commands.length, 2);
+  assert.doesNotMatch(commands.join("\n"), /webAuthAppId/);
+});
 
 const template = existsSync(inRoot("infra/main.json")) ? JSON.parse(readFileSync(inRoot("infra/main.json"), "utf8")) : {};
 

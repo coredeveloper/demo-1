@@ -281,9 +281,12 @@ function PairRow({ webId, dockOpen }: { webId: string; dockOpen: boolean }) {
     let stop = false;
     const check = async () => {
       try {
-        const res = await fetch("/api/pair", { headers: { "x-web-id": webId } });
+        const res = await appFetch("/api/pair", { headers: { "x-web-id": webId } });
         const answer = await res.json();
-        if (!stop) setPairing((before) => pairingAfter(before, answer));
+        if (stop) return;
+        // 401: the sign-in has ended.
+        if (res.status === 401) setPairing((before) => ({ ...before, error: answer.error }));
+        else setPairing((before) => pairingAfter(before, answer));
       } catch {
         /* transient */
       }

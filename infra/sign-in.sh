@@ -61,7 +61,10 @@ summary() {
   fi
   say "This run changed:"
   for text in "${all[@]}"; do say "  - $text"; done
-  [[ $switched != on ]] || say "Way back: bash infra/sign-in.sh off"
+  if [[ $switched == on || ($switched == no && $is_on == yes) ]]; then
+    say "Way back: bash infra/sign-in.sh off. Do not delete the registration before that, or nobody can sign in."
+    return
+  fi
   ((${#done_so_far[@]} == 0)) || say "The registration does no harm and can stay. To delete it: az ad app delete --id \"\$(az ad app list --filter \"displayName eq '$REGISTRATION'\" --query '[0].appId' -o tsv)\""
 }
 
@@ -118,11 +121,11 @@ read_azure() {
 
 # ── the registration in Microsoft Entra ────────────────────────────────
 
-FIELDS="join('|', [appId, signInAudience, to_string(web.implicitGrantSettings.enableIdTokenIssuance), to_string(web.implicitGrantSettings.enableAccessTokenIssuance), to_string(api.requestedAccessTokenVersion), join(' ', identifierUris), join(' ', web.redirectUris), to_string(length(passwordCredentials) || \`0\`)])"
+FIELDS="join('|', [appId, signInAudience, to_string(web.implicitGrantSettings.enableIdTokenIssuance), to_string(web.implicitGrantSettings.enableAccessTokenIssuance), to_string(api.requestedAccessTokenVersion), join(' ', identifierUris), join(' ', web.redirectUris), to_string(sum([length(passwordCredentials || \`[]\`), length(keyCredentials || \`[]\`)]))])"
 
 registration="" # missing, right or different
 principal=""    # missing, right, limited or off
-passwords=0
+passwords=0     # and certificates
 
 read_registration() {
   local redirects lines
@@ -175,9 +178,13 @@ prepare_registration() {
   local settings=(--sign-in-audience AzureADMyOrg --web-redirect-uris "$callback"
     --enable-id-token-issuance true --enable-access-token-issuance false --requested-access-token-version 2)
   if [[ $registration == missing ]]; then
+    done_so_far=("perhaps created the registration $REGISTRATION. Look with: bash infra/sign-in.sh check")
     # az creates no password here.
-    azure ad app create --display-name "$REGISTRATION" "${settings[@]}" --query appId -o tsv || return
-    done_so_far+=("created the registration $REGISTRATION in Microsoft Entra")
+    azure ad app create --display-name "$REGISTRATION" "${settings[@]}" --query appId -o tsv || {
+      done_so_far=()
+      return 1
+    }
+    done_so_far=("created the registration $REGISTRATION in Microsoft Entra")
     [[ $answer =~ $ID ]] || {
       problem="Azure did not name the ID of the new registration."
       return 1
@@ -219,8 +226,21 @@ is_on=no       # yes when the sign-in is on, with any values
 on_for=""      # client ID in the setting
 is_right=no    # yes when it is on and all values that matter are right
 
+# How many settings there are that this script never writes and that could let others in or keep
+# tokens. Azure can list a provider that nobody set up, so only one with an ID counts.
+others() {
+  local p=properties.identityProviders
+  printf '%s' "to_string(length([$p.google.registration.clientId, $p.facebook.registration.appId, " \
+    "$p.gitHub.registration.clientId, $p.twitter.registration.consumerKey, $p.apple.registration.clientId, " \
+    "$p.legacyMicrosoftAccount.registration.clientId, $p.azureStaticWebApps.registration.clientId, " \
+    "keys($p.customOpenIdConnectProviders || \`{}\`) | [0], " \
+    "$p.azureActiveDirectory.validation.allowedAudiences[?@ != 'api://$web' && @ != '$web'] | [0], " \
+    "properties.login.allowedExternalRedirectUrls | [0], properties.login.tokenStore.enabled, " \
+    "properties.platform.configFilePath][?@]))"
+}
+
 read_setting() {
-  azure rest --method get --url "$SETTING_URL" -o tsv --query "join('|', [to_string(properties.platform.enabled), to_string(properties.identityProviders.azureActiveDirectory.registration.clientId), to_string(properties.globalValidation.requireAuthentication), to_string(properties.globalValidation.unauthenticatedClientAction), to_string(properties.globalValidation.redirectToProvider), join(' ', sort(properties.globalValidation.excludedPaths || \`[]\`)), to_string(properties.identityProviders.azureActiveDirectory.registration.openIdIssuer), join(' ', properties.identityProviders.azureActiveDirectory.login.loginParameters || \`[]\`)])" || return
+  azure rest --method get --url "$SETTING_URL" -o tsv --query "join('|', [to_string(properties.platform.enabled), to_string(properties.identityProviders.azureActiveDirectory.registration.clientId), to_string(properties.globalValidation.requireAuthentication), to_string(properties.globalValidation.unauthenticatedClientAction), to_string(properties.globalValidation.redirectToProvider), join(' ', sort(properties.globalValidation.excludedPaths || \`[]\`)), to_string(properties.identityProviders.azureActiveDirectory.registration.openIdIssuer), join(' ', properties.identityProviders.azureActiveDirectory.login.loginParameters || \`[]\`), $(others)])" || return
   [[ $answer == *'|'* ]] || {
     problem="Azure gave no clear answer about the setting of the web app."
     return 1
@@ -228,7 +248,7 @@ read_setting() {
   is_on=no is_right=no on_for=""
   [[ $answer != true\|* ]] || is_on=yes
   [[ ! $answer =~ ^[a-z]+\|($ID) ]] || on_for=${BASH_REMATCH[1]}
-  [[ -z $web || $answer != "true|$web|true|RedirectToLoginPage|azureActiveDirectory|/api/health /api/messages|https://login.microsoftonline.com/$tenant/v2.0|prompt=select_account" ]] || is_right=yes
+  [[ -z $web || $answer != "true|$web|true|RedirectToLoginPage|azureActiveDirectory|/api/health /api/messages|https://login.microsoftonline.com/$tenant/v2.0|prompt=select_account|0" ]] || is_right=yes
 }
 
 write_setting() { # <true or false>
@@ -302,6 +322,9 @@ look_at_refusals() {
   refusals+="$status ${body:0:40}"
 }
 
+# A restart can also repair a bot that could not sign in. "off" does not look at the bot.
+bot_is_fine() { [[ -z $bot_before || $bot == "$bot_before" || $bot == "bot is ready" ]]; }
+
 # Waits until the pages are <closed> or <open> for STEADY seconds without a break, while the free
 # addresses work as before. The server from before answers until the new one is ready.
 wait_for() {
@@ -318,7 +341,7 @@ wait_for() {
       printf '   %d:%02d  %s\n' $((now / 60)) $((now % 60)) "$state"
       last=$state since=""
     fi
-    if [[ $page == "$want" && $health == 200 && $bot == "$bot_before" ]]; then
+    if [[ $page == "$want" && $health == 200 ]] && bot_is_fine; then
       since=${since:-$now}
       ((now - since < steady)) || return 0
     elif ((now >= LIMIT)); then
@@ -365,9 +388,9 @@ health_answers() {
   request /api/health
   [[ $status == 200 && $body == *'"ok"'* ]]
 }
-bot_as_before() {
+bot_answers() {
   look_at_bot
-  [[ $bot == "$bot_before" ]]
+  bot_is_fine
 }
 refusals_as_before() {
   look_at_refusals
@@ -387,7 +410,7 @@ test_from_outside() {
     test_line "$path opens nothing" opens_nothing "$path" || failed=1
   done
   test_line "/api/health answers" health_answers || failed=1
-  test_line "GET /api/messages answers as before ($bot_before)" bot_as_before || failed=1
+  test_line "GET /api/messages answers as before" bot_answers || failed=1
   test_line "POST /api/messages reaches the app as before" refusals_as_before || failed=1
   problem="The test from outside failed, see the lines with FAILED."
   return $failed
@@ -399,18 +422,20 @@ show_state() {
   say "Registration $REGISTRATION: $registration"
   [[ $registration == missing ]] || say "Service principal: $principal"
   [[ $principal != limited ]] || say "  Only assigned people can sign in, because somebody set 'assignment required'."
-  ((passwords == 0)) || say "  It has $passwords password(s). The sign-in does not need them."
+  ((passwords == 0)) || say "  It has $passwords password(s) or certificate(s). The sign-in does not need them."
+  [[ $registration == missing || $on_for == "$web" ]] ||
+    say "  The web app does not use it yet. Every member of the tenant can create one with this name, so check that you know its owner."
   if [[ $is_on == no ]]; then
     say "Sign-in of the web app: off"
   elif [[ $is_right == yes ]]; then
     say "Sign-in of the web app: on, all values are right"
   else
-    say "Sign-in of the web app: on, but some values are different"
+    say "Sign-in of the web app: on, but some values are different or were added"
   fi
 }
 
 go_back() {
-  say "NOT ON. $problem"
+  say "$not_on. $problem"
   if [[ $was_on == yes ]]; then
     say "The sign-in was on before this run, so it stays on. If people cannot work: bash infra/sign-in.sh off"
     summary
@@ -436,12 +461,14 @@ switch_on() {
   refusals_before=$refusals
   [[ $bot != "no clear answer" && $refusals != *"000 "* ]] ||
     stop "/api/messages gives no clear answer. Wait until the app is ready. Nothing was changed."
-  was_on=$is_on
+  was_on=$is_on not_on="NOT ON"
+  [[ $was_on == no ]] || not_on="NOT CORRECTED"
   show_state
+  ((passwords == 0)) || stop "Whoever has the password or certificate could get in with it. Delete it in Microsoft Entra, then run this again. Nothing was changed."
 
   say "1 of 3: the registration in Microsoft Entra"
   prepare_registration && read_setting || {
-    say "NOT ON. $problem"
+    say "$not_on. $problem"
     summary
     exit 1
   }
@@ -450,13 +477,17 @@ switch_on() {
   say "2 of 3: the setting of the web app"
   if [[ $is_right == yes ]]; then
     say "   it is on already"
+    # After a run that was stopped, the server from before can still answer.
+    look_at_page
+    [[ $page == closed ]] || wait_for closed
   else
     switched=on
     write_setting true || {
       reason=$problem
       if read_setting && [[ $is_on == "$was_on" ]]; then
         switched=no
-        say "NOT ON. $reason"
+        say "$not_on. $reason"
+        [[ $was_on == no ]] || say "The sign-in is still on, with the values from before."
         summary
         exit 1
       fi
@@ -477,6 +508,7 @@ switch_on() {
   fi
 
   say "ON. Only accounts of this tenant can open the web pages. Its guests are such accounts too."
+  say "Apps of this tenant can get in with a token from Microsoft Entra. GitHub Actions does this for its test."
   summary
   say "Only a person can test the rest:"
   say "  - open https://$host in a browser, sign in and ask one question in the chat window"
@@ -484,8 +516,7 @@ switch_on() {
 }
 
 switch_off() {
-  look_at_bot
-  bot_before=$bot
+  bot_before=""
   if [[ $is_on == no ]]; then
     say "The sign-in is off already. Nothing was changed."
     return

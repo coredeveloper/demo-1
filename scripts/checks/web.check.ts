@@ -804,6 +804,7 @@ async function checkWindow() {
     }
     const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
     assert.ok(dock.includes("fetch: appFetch,"), "the window uses it for questions");
+    assert.ok(dock.includes('await appFetch("/api/pair"'), "the window uses it for the state of the pairing");
   });
 
   // The window shows a text only for the name Error, otherwise the general sentence.
