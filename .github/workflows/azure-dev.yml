@@ -129,11 +129,13 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # Without status tracking: after a version that crashed at the start, it reported
+      # "failed to start" although the new one was running. The next step is the proof.
       - name: Deploy
         run: >
           az webapp deploy --resource-group "$RESOURCE_GROUP" --name "$WEB_APP"
           --src-path app.zip --type zip --clean true --restart true
-          --track-status true --output none
+          --track-status false --output none
       - name: Wait until this commit answers
         id: live
         run: |
