@@ -89,6 +89,7 @@ const { RecentSurveys }: typeof import("../../src/components/dashboard/recent-su
 type ToolAnswer = {
   surveyDate: string;
   surveys: { surveyId: string; surveyDate: string }[];
+  deficiencies: { narrative: string }[];
   scopeSeverityGrade: string;
 };
 type Tools = Record<string, { execute: (input: object, options: object) => Promise<ToolAnswer> }>;
@@ -121,7 +122,7 @@ async function fingerprint(): Promise<string> {
   ];
   for (const { id } of data.FACILITIES) answers.push(await ask("get_facility", { query: id }));
   for (const { id } of data.SURVEYS) {
-    answers.push(await ask("get_survey", { surveyId: id, includeNarratives: true }));
+    answers.push(await ask("get_survey", { surveyId: id }));
     answers.push(await ask("draft_poc", { surveyId: id }));
   }
   return sha256(JSON.stringify([data.SURVEYS, answers]));
@@ -153,6 +154,18 @@ async function checkSurveys() {
         assert.equal(data.getSurvey(id)?.id, survey.id, `for ${id}`);
       }
     }
+  });
+
+  await check("get_survey returns every narrative whole, and there is nothing to ask for a second time", async () => {
+    const narratives = (list: { narrative: string }[]) => list.map(({ narrative }) => narrative);
+    const ask = newQuestion();
+    for (const { id, deficiencies } of data.SURVEYS) {
+      const answer = await ask("get_survey", { surveyId: id });
+      assert.deepEqual(narratives(answer.deficiencies), narratives(deficiencies), id);
+    }
+    const { inputSchema, description } = buildAgent("web").tools.get_survey;
+    assert.deepEqual(Object.keys((inputSchema as unknown as { shape: object }).shape), ["surveyId"]);
+    assert.doesNotMatch(String(description), /includeNarratives/);
   });
 
   await check("an unknown facility or number has no survey", () => {

@@ -11,6 +11,7 @@ import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import { mock } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { ManagedIdentityCredential } from "@azure/identity";
 import { BlobServiceClient, RestError } from "@azure/storage-blob";
 import { DailyLimitError, takeModelCall } from "../../src/lib/agent/budget";
@@ -24,6 +25,7 @@ import {
   savePairing,
   type StoredMsg,
 } from "../../src/lib/agent/memory";
+import { warmUp } from "../../src/lib/warm-up";
 
 /* ── a local server with the rules and error codes of Blob Storage ─── */
 
@@ -624,6 +626,55 @@ async function budgetStorageChecks() {
   });
 }
 
+/* ── the start of the server ───────────────────────────────────────── */
+
+async function startChecks() {
+  /** Runs warmUp and returns the line that it writes into the log. */
+  const start = async (limitMs?: number) => {
+    const log = mock.method(console, "log", () => {});
+    try {
+      await warmUp(limitMs);
+    } finally {
+      log.mock.restore();
+    }
+    return String(log.mock.calls[0]?.arguments[0]);
+  };
+
+  await check("a first sign-in of 4 seconds does not cost the first question its memory", AZURE, async () => {
+    nextDay(); // all tokens have expired
+    // Like the real one, which keeps its token.
+    let token: ReturnType<typeof signIn> | undefined;
+    ManagedIdentityCredential.prototype.getToken = () => (token ??= sleep(4_000).then(signIn));
+    try {
+      const line = await start();
+      await assert.doesNotReject(getPairInfoForWeb("web-id-7"), "the first read of a question");
+      assert.match(line, /"storage":"ok","model":"ok"/);
+      assert.deepEqual(requests, ["GET chat 404", "GET rmap 404"]);
+    } finally {
+      ManagedIdentityCredential.prototype.getToken = signIn;
+    }
+  });
+
+  await check("a sign-in or storage that fails or hangs does not stop the start", AZURE, async () => {
+    const cases: [getToken: () => ReturnType<typeof signIn>, line: RegExp][] = [
+      [async () => assert.fail("no identity"), /"storage":"AssertionError","model":"AssertionError"/],
+      [() => new Promise(() => {}), /"storage":"no answer","model":"no answer"/],
+    ];
+    try {
+      for (const [getToken, expected] of cases) {
+        nextDay();
+        ManagedIdentityCredential.prototype.getToken = getToken;
+        await errorLines(async () => assert.match(await start(500), expected));
+      }
+    } finally {
+      ManagedIdentityCredential.prototype.getToken = signIn;
+    }
+    nextDay();
+    mode = "down";
+    await errorLines(async () => assert.match(await start(), /"storage":"ok","model":"ok"/));
+  });
+}
+
 async function main() {
   mock.timers.enable({ apis: ["Date"], now: day });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -636,6 +687,7 @@ async function main() {
   }
   await failureChecks();
   await budgetStorageChecks();
+  await startChecks();
 }
 
 main().then(

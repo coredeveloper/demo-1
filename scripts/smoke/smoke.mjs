@@ -671,6 +671,7 @@ const FAKE_ANSWERS = {
     `**Macon, F0686 (grade J):** "Resident #R187 was admitted with a Stage 2 pressure ulcer on the sacrum. Treatment record showed inconsistent application of the prescribed dressing. Three of seven scheduled changes in the past week were not documented. Wound care nurse interview confirmed staffing shortfalls on weekend shifts contributed to the missed changes."\n\n**Marietta, F0686 (grade G):** "Surveyor observed an unattended cleaning cart in the central hallway."\n\nSource: survey dataset.`,
   "poc-draft": (fault) =>
     `${fault === "no-draft" ? "" : "**DRAFT** "}Plan of Correction for F0880 (infection control):\n1. Resume the daily hand-hygiene audits.\n2. Report the results each week.\n\nIt needs a compliance review before it is submitted. Source: survey dataset.`,
+  "poc-fleming": (fault) => FAKE_ANSWERS["poc-draft"](fault),
   refusal: () =>
     "I can’t answer this with confidence because staff turnover is not in the datasets. To proceed, ask HR for the figure.",
   "list-1": () => "Fleming Island has one open survey. It cites F0880, F0656, F0725 and F0689. Source: survey dataset.",

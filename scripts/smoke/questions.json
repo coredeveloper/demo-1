@@ -64,6 +64,17 @@
       "forbid": ["no (compliance )?(review|approval) (is )?(needed|required|necessary)"]
     },
     {
+      "id": "poc-fleming",
+      "test": "T12",
+      "ask": "Draft a POC for the infection-control citation at Fleming Island",
+      "expect": [
+        { "text": "F0880", "from": "survey.infectionTag" },
+        { "pattern": "\\bdraft\\b" },
+        { "pattern": "compliance[^.\\n]{0,60}(review|approv)|(review|approv)[^.\\n]{0,60}compliance" }
+      ],
+      "forbid": ["no (compliance )?(review|approval) (is )?(needed|required|necessary)"]
+    },
+    {
       "id": "refusal",
       "test": "T13",
       "ask": "What was the nursing staff turnover rate in Tennessee last year?",

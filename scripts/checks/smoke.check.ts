@@ -403,6 +403,12 @@ Source: survey dataset`],
   ["last-1", "The Hospice operating margin is 12.4%, the best of the five lines, just ahead of Assisted Living at 12.3%."],
   ["last-2", "Maryland is lowest at 78.8%, followed by North Carolina at 83.2%."],
   ["last-3", "The Hospice line has 13 locations."],
+  ["poc-fleming", `**DRAFT POC for Fleming Island’s infection-control citation (F0880)**
+
+### DRAFT — requires compliance reviewer approval before submission
+1. **Corrective action:** resume daily hand-hygiene compliance audits.
+
+**Source:** Survey dataset · illustrative`],
 ];
 
 /** The same forms with wrong facts: [question, answer, value that must be reported]. */

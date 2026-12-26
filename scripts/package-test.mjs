@@ -3,7 +3,8 @@
  * Test of the package before it is deployed: unpacks app.zip into a new folder,
  * starts the server there like App Service does and asks it for pages and
  * answers. A local fake plays the managed identity and the gateway. Storage is
- * not reachable. Needs Node and unzip, no packages.
+ * not reachable. Also checks that the server has signed in before its first
+ * answer. Needs Node and unzip, no packages.
  *
  *   node scripts/package-test.mjs --zip <file> --commit <sha>     (GitHub Actions only)
  *
@@ -58,6 +59,9 @@ const IDENTITY_HEADER = "made-up-identity-header";
 const TOKEN = "made-up-token-for-";
 const SCOPE = "https://ai.gateway.azure.com/.default";
 const RESPONSES_PATH = "/default/models/openai/v1/responses";
+const SIGN_IN_MS = 1_000;
+/** What the server needs a token for before its first answer: the gateway and storage. */
+const SIGN_INS = "https://ai.gateway.azure.com https://storage.azure.com";
 
 /** The settings of the web app (infra/main.json). All values are made up. */
 const SETTINGS = {
@@ -143,10 +147,12 @@ async function streamEvents(res, output, pauseMs) {
 
 /**
  * Starts the fake on a free port. `settings` lead the app to it, `modelRequests`
- * are the bodies that the gateway got, `refusals` say what was wrong in a request.
+ * are the bodies that the gateway got, `signIns` the services for which it gave a
+ * token, `refusals` say what was wrong in a request.
  */
 export async function startFakes() {
   const modelRequests = [];
+  const signIns = [];
   const refusals = [];
 
   const server = http.createServer(async (req, res) => {
@@ -162,7 +168,10 @@ export async function startFakes() {
     const url = new URL(req.url, "http://fake");
     if (req.method === "GET" && url.pathname === "/msi/token") {
       const { refusal, ...token } = identityReply(req, url);
-      return refusal ? refuse(400, refusal) : reply(200, token);
+      if (refusal) return refuse(400, refusal);
+      await sleep(SIGN_IN_MS);
+      signIns.push(token.resource);
+      return reply(200, token);
     }
     if (req.method !== "POST" || url.pathname !== RESPONSES_PATH) {
       return refuse(404, `unknown address ${req.method} ${url.pathname}`);
@@ -199,6 +208,7 @@ export async function startFakes() {
       IDENTITY_HEADER,
     },
     modelRequests,
+    signIns,
     refusals,
     stop() {
       server.close();
@@ -423,11 +433,15 @@ async function test(zip, commit) {
 
   await point("the server starts and shows its commit", () => showsCommit(app, commit));
   if (failures === 0) {
+    const signedIn = () => same(fakes.signIns.toSorted().join(" "), SIGN_INS, "the list of sign-ins");
+    await point("the server has signed in before its first answer", signedIn);
     await point("pages and files", () => showsPages(app));
     await Promise.all([
       point("an answer arrives piece by piece and not compressed", () => streams(app)),
       point("tool with chart, content filter, slow answer", () => answersInOtherWays(app)),
     ]);
+    // The routes and the start are separate bundles. A second sign-in means that they do not share it.
+    await point("no question needed another sign-in", signedIn);
     await point("the server still answers after a body that is too large", () => survivesLargeBody(app));
     await point("the server log contains no settings", () => same(app.settingsInLog().join(", "), "", "the setting in the log"));
   }
