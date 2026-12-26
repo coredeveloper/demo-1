@@ -102,8 +102,8 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 
 | Parameter | Test phase | Later | Note |
 |---|---|---|---|
-| `dayCostLimitUsd` | 12 | 5 | Dollar limit a day in the gateway, for all callers together. Text, because of values like 0.01 |
-| `monthCostLimitUsd` | 60 | 60 | Dollar limit a month in the gateway. The gateway counts with the global price of the model ($2.50 and $15 for a million tokens). The price of our Data Zone deployment is 10% higher, so the bill can be 10% above both limits |
+| `dayCostLimitUsd` | 10.9 | 4.5 | Dollar limit a day in the gateway, for all callers together. In real money this is about $12, later about $5. Text, because of values like 0.01 |
+| `monthCostLimitUsd` | 54 | 54 | Dollar limit a month in the gateway. In real money this is about $60. The gateway counts with the global price of the model ($2.50 and $15 for a million tokens), but the price of our Data Zone deployment is 10% higher. So both values are the approved amount divided by 1.1, rounded down |
 | `modelCallsPerDay` | 600 | 250 | Limit in the app. 0 refuses every question |
 | `maxOutputTokens` | 8000 | | 4000 if the model quota is too small. Measured on 2026-12-26: Azure does not count this limit against the model quota |
 | `reasoningEffort` | low | | `medium` if the answers are too weak |
@@ -126,7 +126,13 @@ Do not "correct" the value `High` in the template. `severityThreshold` `High` bl
 
 Change `modelName` and `modelVersion`. Do it shortly after 00:00 UTC, because the day limit starts again then. The dollar limits belong to the alias of one model. After the change the old alias stays and the new alias has its own limits, so the amounts of both can add up.
 
-If you change the model in the middle of a month, set `monthCostLimitUsd` to 60 minus the amount already used in this month, and set it back to 60 on the first day of the next month. Do the same with `dayCostLimitUsd` on that day. The cost analysis of the resource group in the Azure portal shows the amount. For this pay-as-you-go subscription it can be up to 72 hours behind, so also subtract three times the day limit from the month limit.
+If you change the model in the middle of a month, lower `monthCostLimitUsd` for the rest of the month:
+
+1. Read the amount already used in this month in the cost analysis of the resource group in the Azure portal. This is real money. For this pay-as-you-go subscription it can be up to 72 hours behind.
+2. Take $60, subtract this amount and also three times the day limit in real money ($12, later $5).
+3. Divide the result by 1.1 and write it into `monthCostLimitUsd`. Set it back to 54 on the first day of the next month.
+
+If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the same way for the rest of that day.
 
 ## Rules for every later run
 
@@ -137,7 +143,7 @@ If you change the model in the middle of a month, set `monthCostLimitUsd` to 60 
 - Create the GitHub environment `azure-dev` with the branch rule `azure/dev` before you set the variable `AZURE_DEPLOY`. The deploy identity has rights only on this web app, but it can read the app settings there, and the code that it deploys runs with the identity of the app. The branch rule is the protection.
 - The shared keys of the log workspace are switched off. The preview does not show this. Read `features.disableLocalAuth` of the workspace back after the run. It must be `true`. After the first run, check that the logs of the web app arrive.
 - Each run writes the complete list of app settings and all tags. Something that somebody added by hand in the portal is lost. Add it to the template instead.
-- A run can restart the web app. Do not run it during a demo. The first runs took 7 to 12 minutes, almost all of it for the Foundry resource. The model answers during that time.
+- A run restarts the web app if an app setting changes, for example `modelCallsPerDay`. Do not run it during a demo. The first runs took 7 to 12 minutes, almost all of it for the Foundry resource. The model answers during that time. Three later runs on 2026-12-26 took about two minutes each. The app stayed reachable, because Azure starts the new server before it stops the old one.
 - After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template does not accept the terms of Teams for you.
 - Changed limits need up to four minutes until they work. The money counted so far stays.
 - The preview cannot calculate values that Azure knows only after the creation. So it can show Modify for the app settings, the bot and the roles, although nothing changes.
