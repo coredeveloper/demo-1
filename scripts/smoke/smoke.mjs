@@ -13,7 +13,8 @@
  * token. Then the script also tests that everything is closed without it. --only
  * closed tests just that, without a token and without a question.
  * A page has 20 seconds (--patience). If it is too slow or the connection breaks,
- * it gets one second try, and the log says so. A question never gets one.
+ * it gets one second try with three times as long, and the log says so. A question
+ * never gets one.
  * Exit codes: 0 passed, 1 failed, 2 stopped by a usage limit.
  */
 import { spawn } from "node:child_process";
@@ -394,18 +395,18 @@ class Run {
     return fetch(this.url + route, { signal: AbortSignal.timeout(60_000), ...init, headers });
   }
 
-  async page(route) {
-    const res = await this.request(route, { signal: AbortSignal.timeout(this.patience * 1000) });
+  async page(route, seconds) {
+    const res = await this.request(route, { signal: AbortSignal.timeout(seconds * 1000) });
     return { res, body: Buffer.from(await res.arrayBuffer()) };
   }
 
   /** Without a token and a redirect, and with the path as it is written. fetch would clean it up. */
-  async stranger(method, route, content = "") {
+  async stranger(method, route, content, seconds) {
     const req = (this.url.startsWith("https:") ? https : http).request(this.url, {
       method,
       path: route,
       headers: content ? { "content-type": "application/json", "content-length": content.length } : {},
-      signal: AbortSignal.timeout(this.patience * 1000),
+      signal: AbortSignal.timeout(seconds * 1000),
     });
     req.end(content);
     const [res] = await once(req, "response");
@@ -414,21 +415,25 @@ class Run {
   }
 
   /** A page or a file with its content. Only a slow server or a broken connection gets a second try. */
-  async load(route, send = () => this.page(route)) {
+  async load(route, send = (seconds) => this.page(route, seconds)) {
     for (let attempt = 1; ; attempt++) {
+      const seconds = attempt === 1 ? this.patience : this.patience * 3;
+      let isLate = false;
       let reason;
       try {
-        const { res, body } = await send();
+        const { res, body } = await send(seconds);
         if (attempt === 2 || !NOT_READY_STATUS.includes(res.status)) return { res, body };
         reason = `status ${res.status}`;
       } catch (e) {
-        const isLate = [e.name, e.cause?.name].includes("TimeoutError");
+        isLate = [e.name, e.cause?.name].includes("TimeoutError");
         reason = isLate
-          ? `no answer in ${this.patience} seconds`
+          ? `no answer in ${seconds} seconds`
           : (e.cause?.code ?? e.cause?.message ?? e.code ?? e.message);
         if (attempt === 2 || !(isLate || NOT_READY_CODES.includes(reason))) throw new Error(`${route}: ${reason}`);
       }
       console.log(`      second try for ${route}: ${reason}`);
+      // A restart needs a moment. After a timeout there was enough waiting.
+      if (!isLate) await sleep(this.patience * 250);
     }
   }
 
@@ -598,7 +603,7 @@ class Run {
 
     const look = async (method, route, content, isRight) => {
       try {
-        const answer = await this.load(route, () => this.stranger(method, route, content));
+        const answer = await this.load(route, (seconds) => this.stranger(method, route, content, seconds));
         if (!isRight(answer)) findings.push(`${method} ${route}: open, status ${answer.res.status}`);
         else if (!isClosed(answer)) console.log(`      ${route}: status ${answer.res.status}, shows nothing`);
       } catch (e) {
