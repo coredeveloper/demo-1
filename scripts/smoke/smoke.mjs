@@ -14,7 +14,7 @@
  * closed tests just that, without a token and without a question.
  * A page has 20 seconds (--patience). If it is too slow or the connection breaks,
  * it gets one second try with three times as long, and the log says so. A question
- * never gets one.
+ * gets one only after a plain status 502, 503 or 504, and it counts as a new one.
  * Exit codes: 0 passed, 1 failed, 2 stopped by a usage limit.
  */
 import { spawn } from "node:child_process";
@@ -414,10 +414,18 @@ class Run {
     return { res: { status: res.statusCode, headers }, body: await buffer(res) };
   }
 
-  /** A page or a file with its content. Only a slow server or a broken connection gets a second try. */
-  async load(route, send = (seconds) => this.page(route, seconds)) {
+  async secondTry(route, reason, pause = this.patience * 250) {
+    console.log(`      second try for ${route}: ${reason}`);
+    await sleep(pause);
+  }
+
+  /**
+   * A page or a file with its content. Only a slow server or a broken connection gets a second try.
+   * Without afterTimeout, the first try has the long time and a slow server gets none.
+   */
+  async load(route, send = (seconds) => this.page(route, seconds), afterTimeout = true) {
     for (let attempt = 1; ; attempt++) {
-      const seconds = attempt === 1 ? this.patience : this.patience * 3;
+      const seconds = attempt === 1 && afterTimeout ? this.patience : this.patience * 3;
       let isLate = false;
       let reason;
       try {
@@ -425,15 +433,15 @@ class Run {
         if (attempt === 2 || !NOT_READY_STATUS.includes(res.status)) return { res, body };
         reason = `status ${res.status}`;
       } catch (e) {
+        if (e instanceof LimitReached) throw e;
         isLate = [e.name, e.cause?.name].includes("TimeoutError");
         reason = isLate
           ? `no answer in ${seconds} seconds`
           : (e.cause?.code ?? e.cause?.message ?? e.code ?? e.message);
-        if (attempt === 2 || !(isLate || NOT_READY_CODES.includes(reason))) throw new Error(`${route}: ${reason}`);
+        if (attempt === 2 || !(isLate ? afterTimeout : NOT_READY_CODES.includes(reason))) throw new Error(`${route}: ${reason}`);
       }
-      console.log(`      second try for ${route}: ${reason}`);
       // A restart needs a moment. After a timeout there was enough waiting.
-      if (!isLate) await sleep(this.patience * 250);
+      await this.secondTry(route, reason, isLate ? 0 : undefined);
     }
   }
 
@@ -444,11 +452,12 @@ class Run {
     return res;
   }
 
-  postJson(route, body, headers = {}) {
+  postJson(route, body, headers = {}, seconds = 60) {
     return this.limited(route, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body: typeof body === "string" ? body : JSON.stringify(body),
+      signal: AbortSignal.timeout(seconds * 1000),
     });
   }
 
@@ -476,7 +485,7 @@ class Run {
     if (left > 0) await sleep(left);
   }
 
-  /** One question. After a busy answer it waits for the window and repeats once. */
+  /** One question. It is repeated once: after a busy answer, or when it did not reach the app. */
   async ask(messages, threadKey) {
     for (let attempt = 1; ; attempt++) {
       if (this.sent >= MAX_QUESTIONS) throw new LimitReached(`this run may ask only ${MAX_QUESTIONS} questions`);
@@ -485,6 +494,7 @@ class Run {
       let answer;
       let wait = BUSY_WAIT_S;
       let limit = null;
+      let status;
       try {
         const res = await this.request("/api/agent", {
           method: "POST",
@@ -492,6 +502,7 @@ class Run {
           body: JSON.stringify({ messages, ...(threadKey ? { threadKey } : {}) }),
           signal: AbortSignal.timeout(150_000),
         });
+        status = res.status;
         if (res.status === 429) {
           limit = "busy";
           wait = waitFrom(res, REQUEST_LIMIT_WAIT_S);
@@ -505,6 +516,10 @@ class Run {
         }
       } finally {
         this.lastQuestion = performance.now();
+      }
+      if (attempt === 1 && NOT_READY_STATUS.includes(status)) {
+        await this.secondTry("/api/agent", `status ${status}`);
+        continue;
       }
       if (!limit) return answer;
       if (limit !== "busy") throw new LimitReached(`the ${limit} limit is used up`);
@@ -533,9 +548,9 @@ class Run {
   /* ── the tests of level quick ────────────────────────────────────── */
 
   async version() {
-    const res = await this.request("/api/health", { signal: AbortSignal.timeout(120_000) });
+    const { res, body: content } = await this.load("/api/health");
     if (res.status !== 200) return [`status ${res.status}`];
-    const body = await res.json();
+    const body = JSON.parse(content);
     const findings = [];
     if (body.status !== "ok") findings.push(`status field ${JSON.stringify(body.status)}`);
     if (!/^[0-9a-f]{40}$/.test(body.commit ?? "")) findings.push(`no full commit: ${JSON.stringify(body.commit)}`);
@@ -639,8 +654,12 @@ class Run {
       ["no token", activity, {}, 401],
       ["self-made token", activity, { authorization: `Bearer ${selfMadeToken(activity.serviceUrl)}` }, 401],
     ]) {
-      const res = await this.postJson("/api/messages", body, headers);
-      const text = (await res.text()).trim();
+      const send = async (seconds) => {
+        const res = await this.postJson("/api/messages", body, headers, seconds);
+        return { res, body: await res.text() };
+      };
+      const { res, body: answer } = await this.load("/api/messages", send, false);
+      const text = answer.trim();
       if (res.status !== expected) findings.push(`${name}: status ${res.status} instead of ${expected}`);
       else if (expected === 401 && text !== "unauthorized") findings.push(`${name}: the text says more than "unauthorized"`);
     }

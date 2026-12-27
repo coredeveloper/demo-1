@@ -154,7 +154,7 @@ bash infra/sign-in.sh off     # switches off, keeps the registration
 
 Who can enter:
 
-- Every account of our own Entra tenant, also the guests of this tenant. Every member can invite guests. Any other account gets an error page of Microsoft. Each person agrees once at the first sign-in.
+- Every account of our own Entra tenant, also the guests of this tenant. Any other account gets an error page of Microsoft. Each person agrees once at the first sign-in.
 - Every app and service identity of the tenant that asks Entra for a token for this registration. It needs no permission for that. GitHub Actions does this in the job `smoke` with `id-pruitthealth-demo-deploy`.
 
 A sign-in lasts 8 hours. After that the chat window asks the user to reload the page.

@@ -78,7 +78,7 @@ sign-in.sh creates or changes exactly this and nothing else:
 What follows from it:
 - Each person agrees once at the first sign-in to show name and address.
 - Who can enter: every account of our tenant with its guests, and every app or service identity of
-  the tenant. Every member can invite guests. GitHub Actions enters with id-pruitthealth-demo-deploy
+  the tenant. GitHub Actions enters with id-pruitthealth-demo-deploy
   to test the app.
 
 Possible only after a new yes from the user

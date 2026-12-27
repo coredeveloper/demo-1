@@ -170,15 +170,25 @@ jobs:
       # only for some minutes. The messages of az can name the tenant, and this log is public.
       - name: Quick test of the deployed app
         run: |
-          setting=$(az rest --method get --output tsv \
+          azure() {
+            for try in 1 2 3; do
+              if [ "$try" -gt 1 ]; then
+                echo "az $1 failed, try $try follows in 10 seconds" >&2
+                sleep 10
+              fi
+              az "$@" 2>/dev/null && return
+            done
+            return 1
+          }
+          setting=$(azure rest --method get --output tsv \
             --url "https://management.azure.com/subscriptions/{subscriptionId}/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Web/sites/$WEB_APP/config/authsettingsV2?api-version=2024-04-01" \
-            --query "join(' ', [to_string(properties.platform.enabled), to_string(properties.identityProviders.azureActiveDirectory.registration.clientId)])" 2>/dev/null) ||
+            --query "join(' ', [to_string(properties.platform.enabled), to_string(properties.identityProviders.azureActiveDirectory.registration.clientId)])") ||
             { echo "::error::Azure did not show the sign-in setting of the web app"; exit 1; }
           read -r enabled client <<< "$setting"
           echo "sign-in for the web pages: $enabled"
           if [ "$enabled" = true ]; then
             echo "::add-mask::$client"
-            SMOKE_TOKEN=$(az account get-access-token --resource "api://$client" --query accessToken --output tsv 2>/dev/null) ||
+            SMOKE_TOKEN=$(azure account get-access-token --resource "api://$client" --query accessToken --output tsv) ||
               { echo "::error::Entra gave no token for the web pages. Look with: bash infra/sign-in.sh check"; exit 1; }
             echo "::add-mask::$SMOKE_TOKEN"
             export SMOKE_TOKEN
