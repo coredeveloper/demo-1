@@ -7,10 +7,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { text as textFrom } from "node:stream/consumers";
 import {
   createUIMessageStreamResponse,
   parseJsonEventStream,
@@ -491,7 +492,30 @@ function wrongAnswersCheck() {
 
 /* ── a whole run against a server of this check ────────────────────── */
 
-type Outcome = { results: { id: string; findings: string[] }[]; output: string };
+type Outcome = {
+  exitCode: number;
+  questions: number;
+  failed: string[];
+  results: { id: string; findings: string[] }[];
+  output: string;
+};
+
+async function runSmoke(url: string, level: string, token = ""): Promise<Outcome> {
+  const json = path.join(mkdtempSync(path.join(tmpdir(), "smoke-check-")), "result.json");
+  // With this patience the pause before a second try is half a second.
+  const args = ["--url", url, "--level", level, "--gap", "0", "--patience", "2", "--json", json];
+  // Not spawnSync: it would stop the server of this process.
+  const child = spawn(process.execPath, [inRoot("scripts/smoke/smoke.mjs"), ...args], {
+    timeout: 60_000,
+    env: { ...process.env, SMOKE_TOKEN: token },
+  });
+  let output = "";
+  child.stdout.on("data", (bytes) => (output += bytes));
+  child.stderr.on("data", (bytes) => (output += bytes));
+  await new Promise((done) => child.on("close", done));
+  assert.ok(existsSync(json), output);
+  return { ...JSON.parse(readFileSync(json, "utf8")), output };
+}
 
 /** Without an answer the connection breaks. */
 async function runAgainst(level: string, answer: (route: string, body: string) => Response | null): Promise<Outcome> {
@@ -505,18 +529,12 @@ async function runAgainst(level: string, answer: (route: string, body: string) =
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const json = path.join(mkdtempSync(path.join(tmpdir(), "smoke-check-")), "result.json");
-  const args = ["--url", url, "--level", level, "--gap", "0", "--json", json];
-  // Not spawnSync: it would stop the server of this process.
-  const child = spawn(process.execPath, [inRoot("scripts/smoke/smoke.mjs"), ...args], { timeout: 60_000 });
-  let output = "";
-  child.stdout.on("data", (bytes) => (output += bytes));
-  child.stderr.on("data", (bytes) => (output += bytes));
-  await new Promise((done) => child.on("close", done));
-  server.closeAllConnections();
-  server.close();
-  assert.ok(existsSync(json), output);
-  return { ...JSON.parse(readFileSync(json, "utf8")), output };
+  try {
+    return await runSmoke(url, level);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 }
 
 /** The browser sends the text parts back as it got them, for example those before and after a tool call. */
@@ -590,7 +608,10 @@ async function secondTryCheck() {
     "GET /financial": [() => status(500), () => page("text/html", "finance")],
     [pdf]: [() => null, () => page("application/pdf", "%PDF-1.7")],
     "GET /api/messages": [() => status(502), () => Response.json({ configured: true, outboundAuth: "ok" })],
-    "POST /api/agent": [() => status(503)],
+    // Neither a wrong status nor a wrong text is hidden by the first answer.
+    "GET /api/health": [() => status(503), () => status(500)],
+    "POST /api/messages": [() => null, () => status(400), () => status(502), () => status(200), () => status(504), () => status(401)],
+    "POST /api/agent": [() => status(503), () => status(500)],
   };
   const requests: Record<string, number> = {};
   const { results, output } = await runAgainst("quick", (route) => {
@@ -605,16 +626,104 @@ async function secondTryCheck() {
     "GET /financial": 1,
     [pdf]: 2,
     "GET /api/messages": 2,
-    "POST /api/agent": 1,
+    "GET /api/health": 2,
+    "POST /api/messages": 6,
+    "POST /api/agent": 2,
   });
   const findings = (id: string) => results.find((r) => r.id === id)?.findings.join("\n") ?? "";
   assert.match(findings("T6"), /^\/: status 504$/m);
   assert.match(findings("T6"), /^\/financial: status 500$/m);
   assert.doesNotMatch(findings("T6"), /^\/surveys: |pdf/im);
-  assert.doesNotMatch(findings("T17"), /GET|configured|outboundAuth/);
+  assert.equal(findings("T5"), "status 500");
+  assert.equal(findings("T17"), 'no token: status 200 instead of 401\nself-made token: the text says more than "unauthorized"');
+  assert.equal(findings("T7"), "error: status 500: not ready");
   const lines = [...output.matchAll(/^ +second try for (\S+): (.+)$/gm)].map(([, route, reason]) => `${route}: ${reason}`);
-  assert.deepEqual(lines.filter((l) => !l.includes(".pdf")).sort(), ["/: status 504", "/api/messages: status 502", "/surveys: status 503"]);
-  assert.equal(lines.length, 4, output);
+  const withStatus = lines.filter((l) => l.includes(": status")).sort();
+  assert.deepEqual(withStatus, [
+    "/: status 504",
+    "/api/agent: status 503",
+    "/api/health: status 503",
+    "/api/messages: status 502",
+    "/api/messages: status 502",
+    "/api/messages: status 504",
+    "/surveys: status 503",
+  ]);
+  // The PDF and the first POST request: the connection broke.
+  assert.equal(lines.length, withStatus.length + 2, output);
+}
+
+/** The model may have worked already, so these questions are not repeated. */
+async function noSecondQuestionCheck() {
+  for (const [name, answer] of [
+    ["a broken connection", () => null],
+    ["an answer that has started", () => streamOf([{ type: "start" }, { type: "error", errorText: "status 503" }])],
+  ] as [string, () => Response | null][]) {
+    let asked = 0;
+    const { questions: sent, failed } = await runAgainst("quick", (route) => {
+      if (route !== "POST /api/agent") return new Response("not found", { status: 404 });
+      asked += 1;
+      return answer();
+    });
+    assert.deepEqual([asked, sent], [1, 1], name);
+    assert.ok(failed.includes("T7"), name);
+  }
+}
+
+/** Level quick against the fake server behind a door that answers with 503 as long as isDown says so. */
+async function runWithOutage(fault: string, isDown: (position: string) => boolean) {
+  const app = await smoke.startFakeServer(fault);
+  const counts: Record<string, number> = {};
+  let asked = 0;
+  const door = createServer(async (req, res) => {
+    const body = await textFrom(req);
+    const name = `${req.method} ${req.url}`;
+    counts[name] = (counts[name] ?? 0) + 1;
+    if (name === "POST /api/agent" && body.includes('"messages"')) asked += 1;
+    if (isDown(`${name}, number ${counts[name]}`)) return res.writeHead(503).end("not ready");
+    // Not fetch: it would clean up the path.
+    const { method, headers } = req;
+    const passed = request(app.url, { path: req.url, method, headers }, (answer) => {
+      res.writeHead(answer.statusCode!, answer.headers);
+      answer.pipe(res);
+    });
+    passed.on("error", () => res.destroy());
+    passed.end(body);
+  });
+  await new Promise<void>((done) => door.listen(0, "127.0.0.1", done));
+  try {
+    const url = `http://127.0.0.1:${(door.address() as AddressInfo).port}`;
+    const outcome = await runSmoke(url, "quick", fault === "sign-in" ? "made-up-token" : "");
+    const positions = Object.entries(counts).flatMap(([name, count]) =>
+      Array.from({ length: count }, (_, i) => `${name}, number ${i + 1}`),
+    );
+    const secondTries = [...outcome.output.matchAll(/^ +second try for /gm)].length;
+    return { ...outcome, asked, positions, secondTries };
+  } finally {
+    door.closeAllConnections();
+    door.close();
+    await app.close();
+  }
+}
+
+async function outageCheck(fault: string, tests: string[]) {
+  const healthy = await runWithOutage(fault, () => false);
+  assert.deepEqual([healthy.exitCode, healthy.secondTries], [0, 0], healthy.output);
+  assert.deepEqual(healthy.results.map((r) => r.id), tests);
+
+  const red: string[] = [];
+  const waiting = [...healthy.positions];
+  const work = async () => {
+    for (let position = waiting.shift(); position; position = waiting.shift()) {
+      const run = await runWithOutage(fault, (now) => now === position);
+      const isRight = run.exitCode === 0 && run.secondTries === 1 && run.questions === run.asked;
+      if (!isRight) red.push(`${position}: failed ${run.failed}, ${run.secondTries} second tries, ${run.questions} of ${run.asked} questions counted`);
+    }
+  };
+  const [staysDown] = await Promise.all([runWithOutage(fault, () => true), ...Array.from({ length: 16 }, work)]);
+  assert.deepEqual(red, [], `one 503 of ${healthy.positions.length} makes the run red`);
+
+  const { exitCode, failed, questions: sent, asked } = staysDown;
+  assert.deepEqual([exitCode, failed, sent, asked], [1, tests, 2, 2], "a 503 that stays");
 }
 
 /** Without the token, a redirect to the sign-in page of Microsoft must not look like a page of the app. */
@@ -813,7 +922,14 @@ async function main() {
   await check("swapped numbers and a wrong grade in the text are found", wrongAnswersCheck);
   await check("the text parts of an answer go back as separate parts", partsCheck);
   await check("T6 opens a survey page with an ID from another day", surveyPageCheck);
-  await check("a page that is not ready gets one second try, a question and a wrong page get none", secondTryCheck);
+  // Mostly waiting, so at the same time.
+  await Promise.all([
+    check("a server that is not ready gets one second try, a wrong answer gets none", secondTryCheck),
+    check("a question is not repeated after a broken connection or a started answer", noSecondQuestionCheck),
+    check("one 503 at any request leaves the run green, one that stays does not", () =>
+      outageCheck("none", ["T5", "T6", "T17", "T7"])),
+    check("the same with a sign-in", () => outageCheck("sign-in", ["T5", "T6", "T17", "T24", "T7"])),
+  ]);
   await check("a page that leads to a sign-in elsewhere is not accepted as a page", foreignPageCheck);
   await check("the self-test finds exactly the ten planted faults", selfTestCheck);
   await check("the Teams manifest fits the official schema 1.30, personal chat only", () => manifestCheck());

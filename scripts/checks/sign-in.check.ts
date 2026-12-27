@@ -367,8 +367,48 @@ check("a refused correction does not say that the sign-in is off", () => {
 
 check("the public log of the smoke test shows no message of az", () => {
   const smoke = readFileSync(inRoot(".github/workflows/azure-dev.yml"), "utf8").split("\n  smoke:")[1];
-  assert.equal(smoke.match(/=\$\(az /g)?.length, 2);
-  assert.equal(smoke.match(/2>\/dev\/null\) \|\|/g)?.length, 2);
+  assert.equal(smoke.match(/=\$\(azure /g)?.length, 2);
+  assert.deepEqual(smoke.match(/^ +az .*/gm)?.map((line) => line.trim()), ['az "$@" 2>/dev/null && return']);
+});
+
+check("a short outage of Azure does not end the smoke test, a longer one does", () => {
+  const workflow = readFileSync(inRoot(".github/workflows/azure-dev.yml"), "utf8");
+  const [, step] = workflow.match(/name: Quick test of the deployed app\n +run: \|\n([\s\S]*?)\n {8}env:/) ?? [];
+  assert.ok(step, "the step is missing");
+  const bin = mkdtempSync(path.join(tmpdir(), "smoke-step-"));
+  const write = (name: string, text: string) => {
+    writeFileSync(path.join(bin, name), `#!/usr/bin/env bash\n${text}\n`);
+    chmodSync(path.join(bin, name), 0o755);
+  };
+  write("sleep", "exit 0");
+  write("node", 'echo "token: $SMOKE_TOKEN"');
+  write("az", `echo "az $1" >> "$CALLS"
+if [[ " $DOWN " == *" $(wc -l < "$CALLS" | tr -d ' ') "* ]]; then echo "ERROR: tenant ${TENANT}" >&2; exit 1; fi
+if [ "$1" = rest ]; then echo "true ${WEB}"; else echo made-up-token; fi`);
+  const runStep = (down: string) => {
+    const calls = path.join(bin, `calls ${down}`);
+    const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, CALLS: calls, DOWN: down };
+    const result = spawnSync("bash", ["-e", "-c", step], { encoding: "utf8", env: { ...env, URL: "", GITHUB_SHA: "" } });
+    const output = `${result.stdout}${result.stderr}`;
+    assert.ok(!output.includes(TENANT), "a message of az is shown");
+    return { code: result.status, output, calls: readFileSync(calls, "utf8").trim().split("\n").join(", ") };
+  };
+  for (const [down, calls] of [
+    ["none", "az rest, az account"],
+    ["1", "az rest, az rest, az account"],
+    ["1 2", "az rest, az rest, az rest, az account"],
+    ["2 3", "az rest, az account, az account, az account"],
+  ]) {
+    const result = runStep(down);
+    assert.deepEqual([result.code, result.calls], [0, calls], result.output);
+    assert.match(result.output, /^token: made-up-token$/m);
+  }
+  const setting = runStep("1 2 3");
+  assert.deepEqual([setting.code, setting.calls], [1, "az rest, az rest, az rest"]);
+  assert.match(setting.output, /^::error::Azure did not show the sign-in setting of the web app$/m);
+  const token = runStep("2 3 4");
+  assert.deepEqual([token.code, token.calls], [1, "az rest, az account, az account, az account"]);
+  assert.match(token.output, /^::error::Entra gave no token for the web pages\./m);
 });
 
 check("the normal commands for the template leave the sign-in as it is", () => {
