@@ -67,9 +67,13 @@ async function requestToken(): Promise<string> {
   }
 }
 
-/** Repeats a failure for 60 seconds, because everyone can call GET /api/messages. */
-export async function connectorToken(): Promise<string> {
+/**
+ * Repeats a failure for 60 seconds, because everyone can call GET /api/messages.
+ * `renew` is for a token that Teams refused: only a new credential asks for a new one.
+ */
+export async function connectorToken(renew = false): Promise<string> {
   if (failure && Date.now() < failure.until) throw failure.error;
+  if (renew) credential = undefined;
   pending ??= requestToken().finally(() => {
     pending = undefined;
   });

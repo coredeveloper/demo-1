@@ -45,7 +45,9 @@ type TeamsActivity = {
   conversation?: { id?: string; conversationType?: string; tenantId?: string };
   from?: { id?: string; name?: string; aadObjectId?: string };
   recipient?: { id?: string; name?: string };
+  action?: string;
   membersAdded?: { id?: string }[];
+  membersRemoved?: { id?: string }[];
   entities?: { type?: string; text?: string; mentioned?: { id?: string } }[];
   attachments?: unknown[];
   value?: unknown;
@@ -78,6 +80,23 @@ function cleanText(activity: TeamsActivity): string {
     .replace(/<\/?at>/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** One line without text, names or IDs. */
+function log(event: "activity" | "welcome", details?: { type?: string; action?: string }) {
+  console.log(JSON.stringify({ event, surface: "teams", ...details }));
+}
+
+const botAdded = ({ membersAdded, recipient }: TeamsActivity) =>
+  Boolean(membersAdded?.some((m) => m.id && m.id === recipient?.id));
+
+/** For the log: what an installationUpdate or a conversationUpdate reports. */
+function whatHappened(activity: TeamsActivity): string | undefined {
+  if (activity.type === "installationUpdate") return activity.action;
+  if (activity.type !== "conversationUpdate") return undefined;
+  if (botAdded(activity)) return "bot-added";
+  if (activity.membersAdded?.length) return "member-added";
+  return activity.membersRemoved?.length ? "member-removed" : "other";
 }
 
 /** Starts after the response. Must be called while the request is handled. */
@@ -128,6 +147,7 @@ async function handleMessage(activity: TeamsActivity) {
       return;
     }
     await streamer.finish(WELCOME);
+    log("welcome");
     return;
   }
 
@@ -138,6 +158,11 @@ async function handleMessage(activity: TeamsActivity) {
     await streamer.finish(await pair(pairMatch[1], userId, activity.from?.name));
     return;
   }
+
+  // Nobody waits for the typing sign, so it cannot delay or stop the answer.
+  sendActivity(serviceUrl, conversationId, { type: "typing" }).catch((e) =>
+    console.error("teams typing sign failed:", describeError(e)),
+  );
 
   // A generator, so that a failure before the stream starts gets the same reply.
   let threadKey = "";
@@ -177,6 +202,7 @@ export async function POST(req: Request) {
     console.warn("teams request refused:", verdict.reason);
     return new Response("unauthorized", { status: 401 });
   }
+  log("activity", { type: activity.type, action: whatHappened(activity) });
 
   if (activity.type === "message") {
     runInBackground(() => handleMessage(activity));
@@ -185,15 +211,16 @@ export async function POST(req: Request) {
 
   if (
     activity.type === "conversationUpdate" &&
-    activity.membersAdded?.some((m) => m.id && m.id === activity.recipient?.id) &&
+    botAdded(activity) &&
     activity.serviceUrl &&
     activity.conversation?.id
   ) {
     const { serviceUrl } = activity;
     const conversationId = activity.conversation.id;
-    runInBackground(() =>
-      sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME }),
-    );
+    runInBackground(async () => {
+      await sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME });
+      log("welcome");
+    });
     return new Response(null, { status: 200 });
   }
 
