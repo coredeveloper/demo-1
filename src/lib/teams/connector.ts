@@ -20,11 +20,12 @@ const STREAM_THROTTLE_MS = 1200;
 const RETRY_STATUS = [401, 403, 412, 429, 502, 503, 504];
 const RETRY_WAITS_MS = [1000, 2000, 4000];
 const LONGEST_WAIT_MS = 10_000;
+const REQUEST_LIMIT_MS = 15_000;
 
 /**
- * Sends a `message` up to four times if Teams refuses it for a moment. After a
- * broken connection it can arrive twice, which is better than not at all. The
- * parts of a stream get one try, because the next part has their text too.
+ * Sends a `message` up to four times if Teams refuses it for a moment. If Teams
+ * took it but the reply is lost or late, it can arrive twice, which is better than
+ * not at all. The parts of a stream get one try, because the next part has their text too.
  */
 export async function sendActivity(
   serviceUrl: string,
@@ -45,6 +46,7 @@ export async function sendActivity(
         authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(activity),
+      signal: AbortSignal.timeout(REQUEST_LIMIT_MS),
     }).catch(() => null);
     if (res?.ok) {
       const json = (await res.json().catch(() => ({}))) as { id?: string };
@@ -61,7 +63,7 @@ export async function sendActivity(
 
     // This text goes into the logs, and the message of the reply can name people and IDs.
     const code = String(reply?.error?.code ?? "").replace(/\W/g, "");
-    const reason = [res?.status ?? "no connection", code].filter(Boolean).join(" ");
+    const reason = [res?.status ?? "no reply", code].filter(Boolean).join(" ");
     const momentary = !res || (RETRY_STATUS.includes(res.status) && !streamRefused);
     if (!momentary || tries === waits.length) throw new Error(`sendActivity failed (${reason})`);
     console.warn(`teams message is sent again: sendActivity failed (${reason})`);
@@ -96,10 +98,8 @@ export class TeamsStreamer {
     // The final text is trimmed, and Teams wants to find every part in it.
     const text = cumulativeText.trim();
     if (!text || !this.personal || this.sending) return;
-    const now = Date.now();
-    if (now - this.lastSentAt < STREAM_THROTTLE_MS) return;
+    if (Date.now() - this.lastSentAt < STREAM_THROTTLE_MS) return;
     this.sending = true;
-    this.lastSentAt = now;
     try {
       // The opening chunk of a stream must carry streamSequence 1, so the
       // sequence is committed only after a successful send — a failed first
@@ -123,6 +123,8 @@ export class TeamsStreamer {
       // Streaming is best-effort — the final message still lands.
       console.error("teams stream update failed:", e);
     } finally {
+      // Counted from the end: after a slow part, much text waits, and each word would be a new part.
+      this.lastSentAt = Date.now();
       this.sending = false;
     }
   }

@@ -36,6 +36,9 @@ const RUN_LIMIT_MS = 110_000;
 
 const MAX_BODY_BYTES = 256 * 1024;
 
+// Long enough for both events of one "Add", short enough for a real second "Add".
+const WELCOME_PAUSE_MS = 10_000;
+
 type TeamsActivity = {
   type?: string;
   text?: string;
@@ -89,6 +92,15 @@ function log(event: "activity" | "welcome", details?: { type?: string; action?: 
 
 const botAdded = ({ membersAdded, recipient }: TeamsActivity) =>
   Boolean(membersAdded?.some((m) => m.id && m.id === recipient?.id));
+
+/**
+ * Teams reports "Add" with both events. After an earlier removal it can be the
+ * installationUpdate alone, so the first one that arrives gets the welcome text.
+ */
+const reportsAdd = (activity: TeamsActivity) =>
+  activity.type === "installationUpdate"
+    ? activity.action === "add"
+    : activity.type === "conversationUpdate" && botAdded(activity);
 
 /** For the log: what an installationUpdate or a conversationUpdate reports. */
 function whatHappened(activity: TeamsActivity): string | undefined {
@@ -209,14 +221,12 @@ export async function POST(req: Request) {
     return new Response(null, { status: 200 });
   }
 
-  if (
-    activity.type === "conversationUpdate" &&
-    botAdded(activity) &&
-    activity.serviceUrl &&
-    activity.conversation?.id
-  ) {
+  if (reportsAdd(activity) && activity.serviceUrl && activity.conversation?.id) {
     const { serviceUrl } = activity;
     const conversationId = activity.conversation.id;
+    if (rateLimited("teams", `welcome ${conversationId}`, 1, WELCOME_PAUSE_MS)) {
+      return new Response(null, { status: 200 });
+    }
     runInBackground(async () => {
       await sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME });
       log("welcome");
@@ -224,7 +234,7 @@ export async function POST(req: Request) {
     return new Response(null, { status: 200 });
   }
 
-  // Other activity types (typing, reactions, installationUpdate…) — ack only.
+  // Other activity types (typing, reactions…) — ack only.
   return new Response(null, { status: 200 });
 }
 
