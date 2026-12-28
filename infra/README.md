@@ -40,7 +40,7 @@ A question goes from the web chat or the Teams bot to the web app, then to Azure
      --query "value[?name.value=='B1'].{usage:currentValue, limit:limit}" -o table 2>&1 | mask
    ```
 
-   Go on only if the limit is higher than the usage. The preview and `az deployment sub validate` do not check this. On 2026-12-26 the limit in West US 3 was 30 with 0 used, and the limit in East US 2 was 0. So the plan and the web app are in West US 3. The user approved this on 2026-12-26. Another region or a larger plan needs a new yes.
+   Go on only if the limit is higher than the usage. The preview and `az deployment sub validate` do not check this. On 2026-12-26 the limit in West US 3 was 30 with 0 used, and the limit in East US 2 was 0. So the plan and the web app are in West US 3. The owner of the demo approved this on 2026-12-26. Another region or a larger plan needs a new approval.
 
 ## Commands
 
@@ -116,8 +116,8 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 | `reasoningEffort` | low | | `medium` if the answers are too weak |
 | `modelCapacity` | 100 | | 50 or 30 if Azure refuses 100 |
 | `modelName`, `modelVersion` | `gpt-5.4`, `2026-03-05` | | Always change both together. The first choice was `gpt-5.6-terra`, `2026-07-09`. Azure refuses it for this subscription at the moment. Do not run validate, a preview or a deployment with it before Microsoft has lifted the block. The static check is allowed. Read "Change of the model" first |
-| `contentFilterName` | `Microsoft.DefaultV2` | | `survey-text` only after the user said yes. Read "Content filter" first |
-| `webLocation` | `westus3` | | Approved by the user on 2026-12-26 for the plan and the web app. Do not change it any more: it is possible only while plan and web app do not exist |
+| `contentFilterName` | `Microsoft.DefaultV2` | | `survey-text` only after the owner said yes. Read "Content filter" first |
+| `webLocation` | `westus3` | | Approved by the owner on 2026-12-26 for the plan and the web app. Do not change it any more: it is possible only while plan and web app do not exist |
 
 `directFoundry` stays `false`. With `true` the app goes around the gateway and the dollar limits do not work. This needs a new approval. Going back to `false` does not remove the extra role from the app.
 
@@ -125,7 +125,7 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 
 The model uses `Microsoft.DefaultV2`, the default filter of Microsoft. It blocks content of medium and high severity. The template also creates the filter `survey-text`, but no model uses it.
 
-`survey-text` blocks only high severity, because survey citations describe neglect and injuries. It also does not name the two checks for protected material, which the default filter has. So it blocks less than the default and needs the user's yes. Use it only if a test shows that the default filter blocks survey texts. Azure accepts it for the model only when it already exists, so it is not possible in the first run.
+`survey-text` blocks only high severity, because survey citations describe neglect and injuries. It also does not name the two checks for protected material, which the default filter has. So it blocks less than the default and needs the approval of the owner. Use it only if a test shows that the default filter blocks survey texts. Azure accepts it for the model only when it already exists, so it is not possible in the first run.
 
 Do not "correct" the value `High` in the template. `severityThreshold` `High` blocks only high severity. The Foundry portal calls the same setting blocking level `Low`.
 
@@ -171,7 +171,7 @@ What stays open:
 | `/api/messages` | Teams sends the messages for the bot there. The app checks the token of each message itself |
 | `/api/health` | The health check of App Service and the deployment read it. It shows only the state and the commit |
 
-Everything else is closed, also `/api/poc-draft`. A flow in Copilot Studio or Power Automate that calls it needs a token then.
+Everything else is closed.
 
 The commands for the template above do not name `webAuthAppId`, and then the template leaves the sign-in as it is, on or off. With `webAuthAppId` the template writes the same setting as the script, but it does not test it. Use it only to create the web app again. Add it at the end of the parameters:
 
@@ -199,12 +199,23 @@ webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" 
   - `deploymentEnvironment` of the Teams channel. The template does not set it.
   - `Create` of `publicNetworkAccess` for the bot. The template sets it each time, but Azure does not return this value.
 
+## Read the logs
+
+The log of the web app goes to the workspace `log-pruitthealth-demo-dev` and stays there for 30 days. This shows the newest 20 lines. It needs the extension `log-analytics` of the Azure CLI and the lines from "Commands":
+
+```bash
+W="$(az resource show -g rg-pruitthealth-demo-dev -n log-pruitthealth-demo-dev \
+  --resource-type Microsoft.OperationalInsights/workspaces --query properties.customerId -o tsv)"
+az monitor log-analytics query -w "$W" -o table --analytics-query \
+  'AppServiceConsoleLogs | where TimeGenerated > ago(1d) | top 20 by TimeGenerated | project TimeGenerated, ResultDescription' 2>&1 | mask
+```
+
 ## If something goes wrong
 
 - A run fails in the middle: read the error with `az deployment operation group list --resource-group rg-pruitthealth-demo-dev --name hosting --query "[?properties.provisioningState=='Failed'].properties.statusMessage" 2>&1 | mask`. Fix the cause and run the same command again. Finished resources stay.
 - Go back to older values: get the older file with `git checkout <commit> -- infra/main.parameters.json infra/main.json`, make a preview and run it. Before you run it, check that `deployBudget` is `false`.
 - Stop all model calls at once: run with `modelCallsPerDay=0`.
-- Go back to an older version of the app: this is not done here. Run the older GitHub Actions run again. Do not go back to a version before commit `5918369` while the sign-in is on. Such a version does not fit the sign-in, and its quick test fails. Without the sign-in everybody can open the app, so switch it off only after the user said yes.
+- Go back to an older version of the app: this is not done here. Run the older GitHub Actions run again. GitHub allows this for 30 days after the first start of that run. Do not go back to a version before commit `5918369` while the sign-in is on. Such a version does not fit the sign-in, and its quick test fails. Without the sign-in everybody can open the app, so switch it off only after the owner said yes.
 
 The template never deletes a resource. After a change of the model, the old deployment and its alias stay. Deleting something needs its own approval. A deleted Foundry resource can also block its quota for up to 48 hours.
 

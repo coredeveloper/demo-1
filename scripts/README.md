@@ -1,8 +1,8 @@
 # Scripts and checks
 
-The checks run on GitHub, not on the computer of a developer. Each push to a branch `azure/...` starts the workflow `.github/workflows/azure-dev.yml`. Look at the result on GitHub or with `gh run watch`.
+The checks run on GitHub. You can also run them on your computer. Each push to a branch `azure/...` starts the workflow `.github/workflows/azure-dev.yml`. Look at the result on GitHub or with `gh run watch`.
 
-Run the commands in the main folder of the repository. `pnpm exec` needs `pnpm install` first.
+Run the commands in the main folder of the repository. `pnpm exec` needs the packages of the app. If they are missing, pnpm installs them first.
 
 ## Checks
 
@@ -23,6 +23,8 @@ They use no Azure, send no question to the model and cost nothing. To run one: `
 | `run.sh`, `run.test.sh` | Run all checks and report the result, and a test of that |
 
 `scripts/verify-financial-tieout.ts` checks that the financial figures add up: `pnpm exec tsx scripts/verify-financial-tieout.ts`
+
+The workflow also checks types and code style (lint). Lint findings stop the run only in `src/lib/agent`, `src/lib/teams`, `src/app/api` and `scripts`. In other folders they are only listed.
 
 If the message of the newest commit contains `[expect-red]`, only the checks run, and one of them must fail. This proves that a new check finds a mistake. Such a commit is never deployed.
 

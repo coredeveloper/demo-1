@@ -16,7 +16,7 @@ The files are then in `scripts/out/2567/FL` and `scripts/out/2567/GA`. Git ignor
 
 ## 2. Prepare once
 
-You need PowerShell, a SharePoint site and the right to change it.
+You need PowerShell 7.4 or newer, a SharePoint site and the right to change it.
 
 ```powershell
 Install-Module PnP.PowerShell -Scope CurrentUser
@@ -24,7 +24,7 @@ Install-Module PnP.PowerShell -Scope CurrentUser
 Register-PnPEntraIDAppForInteractiveLogin -ApplicationName "PnP-Provisioning" -Tenant <tenant>.onmicrosoft.com
 ```
 
-Only if each region gets its own readers: create two security groups in Microsoft Entra, add test users and note the Object ID of each group.
+Only if each region gets its own readers: create two security groups in Microsoft Entra, add test users and note the Object ID of each group. The command is in the PowerShell module `Microsoft.Graph.Groups` and needs the permission `Group.ReadWrite.All`.
 
 ```powershell
 New-MgGroup -DisplayName 'srv-FL-surveyors' -MailEnabled:$false -SecurityEnabled:$true -MailNickname 'srvFLsurveyors'
@@ -58,5 +58,4 @@ In Copilot Studio, add the address of the library to the agent as a knowledge so
 
 ## Notes
 
-- This repository is public. Do not write IDs of groups, apps or tenants into it.
 - The script sets the rights for a security group of Microsoft Entra. A Microsoft 365 group needs another form of the login name. See the comment in the function `Grant-FolderRead`.

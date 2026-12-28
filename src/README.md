@@ -44,7 +44,7 @@ No page here calls the AI model. FHIR is a standard for health data. `lib/mock-f
 | `/financial/alerts` | List of alerts |
 | `/financial/platform` | How IT would run the platform: data, models, identity, audit log. The content is written by hand and is not live data |
 
-An address that starts with `/finance` leads to `/financial`. Some buttons, for example for exports, only show a message with "(demo)".
+Addresses under `/finance` lead to the same page under `/financial`. Some buttons, for example for exports, only show a message with "(demo)".
 
 A persona decides which tabs and which part of the data are visible:
 
@@ -65,12 +65,13 @@ Personas are only a display in the browser. They protect nothing: everyone who i
 
 **Surveys** (`lib/mock-data.ts`): 5 facilities in Florida and Georgia, 30 surveys, 16 F-tags. A fixed start value creates the same surveys each time. The dates count back from today, so the demo always looks fresh. The server builds the data again on each new day (`currentSurveys()`).
 
+- Fleming Island is a real nursing home with its real address. All survey results in the data are invented.
 - The newest survey of Fleming Island is written by hand. Its finding F0880 has the grade L.
 - A POC is due 10 days after the survey.
 - Two surveys have a PDF: the newest one of Fleming Island and the newest one of Lafayette. Both PDFs are real CMS-2567 reports. The one at Lafayette is the report of another nursing home. All other surveys show a placeholder.
 - The steps of a POC come from templates in `lib/mock-poc.ts`, written by hand. The page, the API and the AI assistant use the same templates.
 
-**Financial figures** (`lib/financial-data.json`): 180 invented locations in 6 states with 5 service lines, as of 2026-05-31. The pages read them only through `lib/financial/selectors.ts`. The texts of the personas and the stories about Maryland and Chesapeake are written by hand (`personas.ts`, `story.ts`, `alerts.ts`). `scripts/verify-financial-tieout.ts` checks that the figures add up.
+**Financial figures** (`lib/financial-data.json`): 180 locations in 6 states with 5 service lines, as of 2026-05-31. The figures are invented. The states and cities follow the real company. The pages read them only through `lib/financial/selectors.ts`. The texts of the personas and the stories about Maryland and Chesapeake are written by hand (`personas.ts`, `story.ts`, `alerts.ts`). `scripts/verify-financial-tieout.ts` checks that the figures add up.
 
 The two sets do not belong together. They can be compared only by state.
 
@@ -90,11 +91,11 @@ One assistant answers on the web and in Teams (`lib/agent/agent.ts`). It uses th
 - **Model:** `gpt-5.4` through Azure AI Gateway (`model.ts`). One answer may take up to 8 steps. A step is one request to the model.
 - **Charts:** on the web the assistant can send a chart. In Teams it sends text only.
 - **Daily limit:** the app counts each request to the model (`budget.ts`). Today's limit is 250 a day, and a new day starts at 00:00 UTC. The gateway also stops at a dollar limit per day and per month. See [../infra/README.md](../infra/README.md).
-- **Errors:** the user gets one clear sentence, for example that the daily limit is reached (`errors.ts`). The log has one line for each answer, without questions, answers or names.
+- **Errors:** the user gets one clear sentence, for example that the daily limit is reached (`errors.ts`). The log has one line for each answer and one for each request to the model, without questions, answers or names. How to read it: [../infra/README.md](../infra/README.md#read-the-logs).
 
 ## Chat history and the link with Teams
 
-`lib/agent/memory.ts` stores the last 20 messages of each chat in Azure Blob Storage, in the container `agent-memory`. The file names are hashes, so they show no names. If the storage does not answer in 3 seconds, the assistant answers without the history.
+`lib/agent/memory.ts` stores the last 20 messages of each chat in Azure Blob Storage, in the container `agent-memory`. The files hold the questions and answers as text. The names of these files are hashes, so they show no person. If the storage does not answer in 3 seconds, the assistant answers without the history.
 
 Each browser has a random ID (`ph-web-user` in its local storage) and so its own chat. In Teams each user has one chat.
 
@@ -102,23 +103,25 @@ To use one chat in both places:
 
 1. Open the chat window on a `/financial` page and choose **Pair with Teams**. It shows a code with 6 characters. The code works once and for 10 minutes.
 2. Send `pair <code>` to the bot in Teams.
-3. From then on, both use the chat of the web. The earlier chat in Teams is not copied.
+3. From then on, both use the chat of the web. The earlier chat in Teams is not copied. The link stores the name that the person has in Teams, and the chat window shows it.
 
 Azure deletes codes after 1 day, chats and links after 30 days without a change, and counters after 60 days.
 
 ## API
 
-Only `/api/health` and `/api/messages` are open. All other addresses need the Microsoft sign-in. Without it Azure answers 401, and the app does not see the request.
+Only `/api/health` and `/api/messages` are open. All other addresses need the Microsoft sign-in. Without it Azure sends a browser to the sign-in page and answers a program with 401. The app does not see the request.
 
 | Address | What it does | Limits |
 |---|---|---|
 | `GET /api/health` | State and commit of the live version | |
 | `POST /api/messages` | Messages for the bot. The app checks the token of each one | 20 messages in 10 minutes for each user, 256 KB |
 | `GET /api/messages` | Shows if the bot is configured and can sign in | |
-| `POST /api/agent` | A question to the assistant. The answer comes as a stream | 30 requests in 10 minutes for each address, 1 MB, 120 seconds. Only the last 20 messages count, each with up to 8,000 characters |
-| `POST /api/pair` | Creates a code for the link with Teams | 10 in 10 minutes, 16 KB |
-| `GET /api/pair` | Shows if this browser is linked. Needs the header `x-web-id` | 300 in 10 minutes |
+| `POST /api/agent` | A question to the assistant. The answer comes as a stream | 30 requests in 10 minutes for each IP address, 1 MB, 120 seconds. Only the last 20 messages count, each with up to 8,000 characters |
+| `POST /api/pair` | Creates a code for the link with Teams | 10 in 10 minutes for each IP address, 16 KB |
+| `GET /api/pair` | Shows if this browser is linked. Needs the header `x-web-id` | 300 in 10 minutes for each IP address |
 | `POST /api/poc-draft` | Draft of a POC from the templates, without the model | 16 KB |
+
+People in one office often have the same IP address. Then they share these limits.
 
 `GET /api/agent` and `GET /api/poc-draft` show how to use them. Too many requests get status 429, a body that is too large gets 413.
 

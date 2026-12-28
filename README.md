@@ -7,7 +7,7 @@ This web app shows how AI can help a nursing home operator with two jobs:
 
 An AI assistant answers questions about both. You can ask it in the web app and in Microsoft Teams.
 
-It is a demo. The data in the app is invented. Only the two sample PDF files are real reports.
+It is a demo. All results and figures are invented. The states, the cities and some names are real. The two sample PDF files are real reports.
 
 ## Where it runs
 

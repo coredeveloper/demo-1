@@ -15,7 +15,7 @@ Teams shows text only. Where the web app would show a chart, Teams shows "(chart
 
 **Sign-in of the bot without a password.** The app has a managed identity, an identity that Azure gives to it. The registration `app-pruitthealth-agent` in Microsoft Entra (the service for accounts and sign-in) trusts this identity. So the app gets a token as the bot, and there is no password that somebody could lose or steal.
 
-`GET /api/messages` shows the state. `"configured":true` and `"outboundAuth":"ok"` mean that the bot can receive and answer.
+`GET /api/messages` shows the state. `"configured":true` and `"outboundAuth":"ok"` mean that all settings are there and the bot can sign in. Only a real question in Teams proves that an answer arrives.
 
 ## What the package allows
 
@@ -42,7 +42,7 @@ Each person does this once, with an account of our own organisation. It is not t
 
 Build the package first, or ask the owner of the demo for it.
 
-1. In Teams, open **Apps**, then **Manage your apps**, then **Upload an app**.
+1. In Teams on a computer or in the browser, open **Apps**, then **Manage your apps**, then **Upload an app**.
 2. Choose **Upload a custom app** and select `pruitthealth-teams.zip`.
 3. Choose **Add**, then **Open**. The bot sends a welcome message.
 
