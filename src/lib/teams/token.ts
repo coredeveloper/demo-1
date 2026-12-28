@@ -49,33 +49,43 @@ function describeSignInError(error: unknown): string {
 
 let credential: TokenCredential | undefined;
 let pending: Promise<string> | undefined;
-let failure: { error: Error; until: number } | undefined;
+let pausedUntil = 0;
 
-async function requestToken(): Promise<string> {
+async function requestToken(renew: boolean): Promise<string> {
   try {
-    credential ??= botCredential();
+    const asked = renew || !credential ? botCredential() : credential;
     // The credential keeps the token until shortly before it expires.
-    const result = await credential.getToken(CONNECTOR_SCOPE);
+    const result = await asked.getToken(CONNECTOR_SCOPE);
     if (!result?.token) throw new Error("no token returned");
-    failure = undefined;
+    credential = asked;
+    pausedUntil = 0;
     return result.token;
   } catch (e) {
-    const error = new Error(`connector token request failed (${describeSignInError(e)})`);
-    console.error(error.message);
-    failure = { error, until: Date.now() + FAILURE_PAUSE_MS };
-    throw error;
+    throw new Error(`connector token request failed (${describeSignInError(e)})`);
   }
 }
 
 /**
- * Repeats a failure for 60 seconds, because everyone can call GET /api/messages.
- * `renew` is for a token that Teams refused: only a new credential asks for a new one.
+ * The caller logs a failure. `renew` is for a token that Teams refused: only a new
+ * credential asks for a new one, and it replaces the old one when it has a token.
  */
 export async function connectorToken(renew = false): Promise<string> {
-  if (failure && Date.now() < failure.until) throw failure.error;
-  if (renew) credential = undefined;
-  pending ??= requestToken().finally(() => {
+  pending ??= requestToken(renew).finally(() => {
     pending = undefined;
   });
   return pending;
+}
+
+/** For GET /api/messages. Everyone can call it, so it repeats a failure for 60 seconds. */
+export async function botSignsIn(): Promise<boolean> {
+  if (Date.now() < pausedUntil) return false;
+  try {
+    await connectorToken();
+    return true;
+  } catch (e) {
+    // One line, also if several requests waited for the same sign-in.
+    if (Date.now() >= pausedUntil) console.error((e as Error).message);
+    pausedUntil = Date.now() + FAILURE_PAUSE_MS;
+    return false;
+  }
 }

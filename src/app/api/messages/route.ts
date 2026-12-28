@@ -24,7 +24,7 @@ import { rateLimited } from "@/lib/rate-limit";
 import { readBody } from "@/lib/read-body";
 import { sendActivity, TeamsStreamer } from "@/lib/teams/connector";
 import { describeError, runAnswer } from "@/lib/teams/run";
-import { botConfigured, connectorToken } from "@/lib/teams/token";
+import { botConfigured, botSignsIn } from "@/lib/teams/token";
 import { validateTeamsRequest } from "@/lib/teams/validate";
 
 export const runtime = "nodejs";
@@ -95,7 +95,7 @@ const botAdded = ({ membersAdded, recipient }: TeamsActivity) =>
 
 /**
  * Teams reports "Add" with both events. After an earlier removal it can be the
- * installationUpdate alone, so the first one that arrives gets the welcome text.
+ * installationUpdate alone, so each of them can bring the welcome text.
  */
 const reportsAdd = (activity: TeamsActivity) =>
   activity.type === "installationUpdate"
@@ -114,6 +114,28 @@ function whatHappened(activity: TeamsActivity): string | undefined {
 /** Starts after the response. Must be called while the request is handled. */
 function runInBackground(work: () => Promise<unknown>) {
   after(() => work().catch((e) => console.error("teams background task failed:", describeError(e))));
+}
+
+/** For each chat, when its last welcome text arrived. Rejected if it did not arrive. */
+const welcomes = new Map<string, Promise<number>>();
+
+/**
+ * Sends one welcome text for both events of one "Add". The second event waits for
+ * the text of the first one and sends its own only if that did not arrive.
+ */
+function welcome(serviceUrl: string, conversationId: string): Promise<number> {
+  const receivedAt = Date.now();
+  const earlier = welcomes.get(conversationId);
+  const send = async () => {
+    const arrivedAt = (await earlier?.catch(() => 0)) ?? 0;
+    if (receivedAt < arrivedAt + WELCOME_PAUSE_MS) return arrivedAt;
+    await sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME });
+    log("welcome");
+    return Date.now();
+  };
+  const arrival = send();
+  welcomes.set(conversationId, arrival);
+  return arrival;
 }
 
 /** Links this Teams user to the browser that shows the code. Returns the reply. */
@@ -224,13 +246,7 @@ export async function POST(req: Request) {
   if (reportsAdd(activity) && activity.serviceUrl && activity.conversation?.id) {
     const { serviceUrl } = activity;
     const conversationId = activity.conversation.id;
-    if (rateLimited("teams", `welcome ${conversationId}`, 1, WELCOME_PAUSE_MS)) {
-      return new Response(null, { status: 200 });
-    }
-    runInBackground(async () => {
-      await sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME });
-      log("welcome");
-    });
+    runInBackground(() => welcome(serviceUrl, conversationId));
     return new Response(null, { status: 200 });
   }
 
@@ -240,12 +256,7 @@ export async function POST(req: Request) {
 
 export async function GET() {
   const configured = botConfigured();
-  const outboundAuth = configured
-    ? await connectorToken().then(
-        () => "ok",
-        () => "failed",
-      )
-    : "not-configured";
+  const outboundAuth = !configured ? "not-configured" : (await botSignsIn()) ? "ok" : "failed";
   return NextResponse.json({
     endpoint: "Microsoft Teams bot messaging endpoint",
     configured,

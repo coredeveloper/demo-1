@@ -23,9 +23,10 @@ const LONGEST_WAIT_MS = 10_000;
 const REQUEST_LIMIT_MS = 15_000;
 
 /**
- * Sends a `message` up to four times if Teams refuses it for a moment. If Teams
- * took it but the reply is lost or late, it can arrive twice, which is better than
- * not at all. The parts of a stream get one try, because the next part has their text too.
+ * Sends a `message` up to four times if Teams refuses it for a moment or the bot
+ * gets no token. If Teams took it but the reply is lost or late, it can arrive twice,
+ * which is better than not at all. The parts of a stream get one try, because the
+ * next part has their text too.
  */
 export async function sendActivity(
   serviceUrl: string,
@@ -38,16 +39,19 @@ export async function sendActivity(
   const waits = activity.type === "message" ? RETRY_WAITS_MS : [];
   let newToken = false;
   for (let tries = 0; ; tries++) {
-    const token = await connectorToken(newToken);
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(activity),
-      signal: AbortSignal.timeout(REQUEST_LIMIT_MS),
-    }).catch(() => null);
+    const token: string | Error = await connectorToken(newToken).catch((e: Error) => e);
+    const res: Response | null =
+      token instanceof Error
+        ? null
+        : await fetch(url, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(activity),
+            signal: AbortSignal.timeout(REQUEST_LIMIT_MS),
+          }).catch(() => null);
     if (res?.ok) {
       const json = (await res.json().catch(() => ({}))) as { id?: string };
       return json.id;
@@ -63,14 +67,18 @@ export async function sendActivity(
 
     // This text goes into the logs, and the message of the reply can name people and IDs.
     const code = String(reply?.error?.code ?? "").replace(/\W/g, "");
-    const reason = [res?.status ?? "no reply", code].filter(Boolean).join(" ");
+    const reason =
+      token instanceof Error
+        ? token.message
+        : [res?.status ?? "no reply", code].filter(Boolean).join(" ");
     const momentary = !res || (RETRY_STATUS.includes(res.status) && !streamRefused);
     if (!momentary || tries === waits.length) throw new Error(`sendActivity failed (${reason})`);
     console.warn(`teams message is sent again: sendActivity failed (${reason})`);
     const named = Number(res?.headers.get("retry-after")) * 1000;
     const wait = named > 0 ? Math.min(named, LONGEST_WAIT_MS) : waits[tries];
     await new Promise((r) => setTimeout(r, wait));
-    newToken = res?.status === 401;
+    // Without a token, the next try asks in the same way again.
+    if (typeof token === "string") newToken = res?.status === 401;
   }
 }
 
