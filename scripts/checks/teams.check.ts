@@ -1,7 +1,7 @@
 /*
  * Checks for the Teams bot: who may send messages, the bot's own sign-in,
  * exactly one final message for every question, and new tries when Teams
- * refuses it for a moment or does not answer. Run with:
+ * refuses it for a moment or does not answer, or the sign-in fails. Run with:
  *   pnpm exec tsx scripts/checks/teams.check.ts
  * Exits 1 when a check fails. Nothing here reaches the network.
  */
@@ -172,6 +172,8 @@ const signIns: { tenantId?: string; scope: string; assertion?: string }[] = [];
 /** Who asked for each token. A credential keeps its token, so only a new one gets a new token. */
 const credentials: unknown[] = [];
 let entraError: Error | null = null;
+/** The results of the next sign-ins, null is a token. After them, entraError counts. */
+const entraTurns: (Error | null)[] = [];
 
 /** Replaces only the calls to Microsoft Entra ID and to the identity endpoint. */
 function fakeEntra() {
@@ -187,7 +189,8 @@ function fakeEntra() {
     };
     credentials.push(this);
     signIns.push({ tenantId, scope: String(scope), assertion: await getAssertion() });
-    if (entraError) throw entraError;
+    const error = entraTurns.length > 0 ? entraTurns.shift() : entraError;
+    if (error) throw error;
     return token("bot-token");
   };
   ClientSecretCredential.prototype.getToken = async (scope) => {
@@ -231,26 +234,19 @@ async function checkSignIn() {
     process.env.BOT_TENANT_ID = TENANT;
   });
 
-  await check("a refused sign-in is remembered for 60 seconds and logged without details", async () => {
-    entraError = refusal();
-    const first = logs.length;
-    const attempt = () => quietly(() => connectorToken().then(() => "a token", (e: Error) => e.message));
+  await check("a refused sign-in names its codes but no ID, and the next request asks again", async () => {
+    entraTurns.push(refusal());
+    const attempt = () => quietly(() => connectorToken().catch((e: Error) => e.message));
     const reason = await attempt();
-    for (const code of [/401/, /invalid_client/, /AADSTS700213/]) assert.match(String(reason), code);
-    await attempt();
-    await atTime(59_000, attempt);
-    assert.equal(signIns.length, 1, "requests within 60 seconds");
-    assert.equal(logs.length - first, 1, "log lines");
-    for (const text of [String(reason), ...logs.slice(first)]) {
-      assert.ok(!text.includes(TENANT) && !text.includes(USER), "the reason names an ID");
-    }
+    for (const code of [/401/, /invalid_client/, /AADSTS700213/]) assert.match(reason, code);
+    assert.ok(!reason.includes(TENANT) && !reason.includes(USER), "the reason names an ID");
+    assert.equal(await attempt(), "bot-token");
   });
 
   await check("the token of the managed identity signs the bot in", async () => {
-    entraError = null;
     signIns.length = 0;
     identityScopes.length = 0;
-    const tokens = await atTime(61_000, () => Promise.all([connectorToken(), connectorToken()]));
+    const tokens = await Promise.all([connectorToken(), connectorToken()]);
     assert.deepEqual(tokens, ["bot-token", "bot-token"]);
     assert.deepEqual(identityScopes, ["api://AzureADTokenExchange/.default"]);
     assert.deepEqual(signIns, [
@@ -572,6 +568,22 @@ async function checkEndpoint(keys: Keys) {
     assert.equal((await post(JSON.stringify(message(QUESTION)))).status, 503);
     process.env.AZURE_CLIENT_ID = OTHER;
   });
+  await check("GET repeats a failed sign-in for 60 seconds with one log line, messages do not wait", async () => {
+    const state = async () => (await (await route.GET()).json()).outboundAuth;
+    entraError = refusal();
+    signIns.length = 0;
+    const first = logs.length;
+    const states = await quietly(async () => [
+      ...(await Promise.all([state(), state()])),
+      await atTime(59_000, state),
+    ]);
+    entraError = null;
+    assert.deepEqual(states, ["failed", "failed", "failed"]);
+    assert.deepEqual([signIns.length, logs.length - first], [1, 1], "sign-ins and log lines");
+    assert.equal(await quietly(state), "failed");
+    assert.equal((await send(message(""))).finals.length, 1);
+    assert.equal(await quietly(state), "ok", "after a message got a token");
+  });
   await check("POST refuses invalid JSON with 400", async () => {
     for (const body of ["{", "null", "1"]) assert.equal((await post(body)).status, 400, body);
   });
@@ -709,6 +721,51 @@ async function checkEndpoint(keys: Keys) {
     }
   });
 
+  /** Reports one "Add" twice. The second event comes offsetMs later, while Teams handles the first try of the text. */
+  async function addedTwice(offsetMs: number, ...replies: Answer[]) {
+    const first = added();
+    const realNow = Date.now;
+    let second: Promise<void> | undefined;
+    connectorReply = async (sentText, signal) => {
+      const reply = replies.shift();
+      if (!second) {
+        const token = await bearer(keys);
+        Date.now = () => realNow() + offsetMs;
+        await post(JSON.stringify({ ...first, membersAdded: undefined, ...installed }), token);
+        second = Promise.all(tasks.splice(0).map((task) => task())).then(() => {});
+      }
+      return (await reply?.(sentText, signal)) ?? Response.json({ id: "message-1" });
+    };
+    try {
+      await quietly(() =>
+        withoutWaiting(async () => {
+          await send(first);
+          await second;
+        }),
+      );
+    } finally {
+      Date.now = realNow;
+      connectorReply = accept;
+    }
+    return posts.length;
+  }
+  await check("a second event during the first try greets only if the first text fails for good", async () => {
+    const refusedText: Answer = () => Response.json({}, { status: 400 });
+    const later: Answer = () => Response.json({}, { status: 503 });
+    assert.equal(await addedTwice(0), 1, "the first text arrives");
+    assert.equal(await addedTwice(0, later, later), 3, "the first text arrives at its third try");
+    assert.equal(await addedTwice(12_000, later), 2, "the first text arrives late");
+    assert.equal(await addedTwice(0, refusedText), 2, "the first text is refused");
+    assert.equal(await addedTwice(0, later, later, later, later, later), 6, "both texts need new tries");
+  });
+  await check("a second event after a failed welcome text greets, a third one does not", async () => {
+    const event = added();
+    connectorReply = () => Response.json({}, { status: 400 });
+    await send(event);
+    connectorReply = accept;
+    assert.deepEqual([(await send(event)).finals.length, (await send(event)).finals.length], [1, 0]);
+  });
+
   let users = 0;
   /** A question of a new user, so that the limit per user does not count it. */
   const question = () => message(QUESTION, { from: { id: `29:user-${++users}`, name: NAME } });
@@ -775,6 +832,51 @@ async function checkEndpoint(keys: Keys) {
       connectorReply = accept;
       assert.equal(new Set(credentials).size, different, String(status));
     }
+  });
+  await check("a failed sign-in counts like no reply, with one log line for each try", async () => {
+    const run = async (activity: object, ...turns: (Error | null)[]) => {
+      entraTurns.push(...turns);
+      signIns.length = 0;
+      const first = logs.length;
+      await send(activity);
+      return logs.slice(first).filter((line) => line.includes("connector token request failed")).length;
+    };
+    assert.equal(await run(added(), refusal()), 1);
+    assert.deepEqual([sent(), waits], [["message"], [1000]]);
+    entraError = refusal();
+    const lines = await run(added());
+    entraError = null;
+    assert.deepEqual([lines, signIns.length, sent(), waits], [4, 4, [], [1000, 2000, 4000]]);
+  });
+  await check("a sign-in that fails for the typing sign or for a part does not stop the answer", async () => {
+    for (const turns of [[refusal()], [null, refusal()], [refusal(), refusal(), refusal()]]) {
+      entraTurns.push(...turns);
+      const { finals } = await send(question());
+      assert.deepEqual([finals, entraTurns.length], [["Answer"], 0]);
+      assert.equal(stored.length, 2, "stored messages");
+    }
+  });
+  await check("a part of a growing answer asks for a token only once", async () => {
+    entraTurns.push(null, refusal());
+    signIns.length = 0;
+    await send(question());
+    assert.deepEqual([sent(), signIns.length, waits], [["typing", "message"], 3, []]);
+  });
+  await check("after a 401 the old credential stays until a new one has a token", async () => {
+    connectorReply = inTurn(isMessage, refusedWith(401));
+    credentials.length = 0;
+    entraTurns.push(null, refusal());
+    await send(added());
+    const [old, failed, renewed] = credentials;
+    assert.deepEqual([sent(), waits], [["message", "message"], [1000, 2000]]);
+    assert.equal(new Set([old, failed, renewed]).size, 3, "each try after the 401 asks with a new credential");
+    connectorReply = inTurn(isMessage, refusedWith(401));
+    entraTurns.push(null, refusal(), refusal(), refusal());
+    await send(added());
+    connectorReply = accept;
+    credentials.length = 0;
+    await send(added());
+    assert.ok(credentials.length === 1 && credentials[0] === renewed, "the last one that had a token");
   });
   await check("a refused part of a growing answer is not sent again", async () => {
     connectorReply = inTurn((p) => p.entities?.[0].streamType === "streaming", refusedWith(503));
