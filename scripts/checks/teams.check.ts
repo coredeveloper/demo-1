@@ -1,6 +1,7 @@
 /*
- * Checks for the Teams bot: who may send messages, the bot's own sign-in, and
- * exactly one final message for every question. Run with:
+ * Checks for the Teams bot: who may send messages, the bot's own sign-in,
+ * exactly one final message for every question, and new tries when Teams
+ * refuses it for a moment or does not answer, or the sign-in fails. Run with:
  *   pnpm exec tsx scripts/checks/teams.check.ts
  * Exits 1 when a check fails. Nothing here reaches the network.
  */
@@ -168,7 +169,11 @@ async function checkValidation(keys: Keys) {
 
 const identityScopes: string[] = [];
 const signIns: { tenantId?: string; scope: string; assertion?: string }[] = [];
+/** Who asked for each token. A credential keeps its token, so only a new one gets a new token. */
+const credentials: unknown[] = [];
 let entraError: Error | null = null;
+/** The results of the next sign-ins, null is a token. After them, entraError counts. */
+const entraTurns: (Error | null)[] = [];
 
 /** Replaces only the calls to Microsoft Entra ID and to the identity endpoint. */
 function fakeEntra() {
@@ -182,8 +187,10 @@ function fakeEntra() {
       tenantId: string;
       getAssertion: () => Promise<string>;
     };
+    credentials.push(this);
     signIns.push({ tenantId, scope: String(scope), assertion: await getAssertion() });
-    if (entraError) throw entraError;
+    const error = entraTurns.length > 0 ? entraTurns.shift() : entraError;
+    if (error) throw error;
     return token("bot-token");
   };
   ClientSecretCredential.prototype.getToken = async (scope) => {
@@ -227,26 +234,19 @@ async function checkSignIn() {
     process.env.BOT_TENANT_ID = TENANT;
   });
 
-  await check("a refused sign-in is remembered for 60 seconds and logged without details", async () => {
-    entraError = refusal();
-    const first = logs.length;
-    const attempt = () => quietly(() => connectorToken().then(() => "a token", (e: Error) => e.message));
+  await check("a refused sign-in names its codes but no ID, and the next request asks again", async () => {
+    entraTurns.push(refusal());
+    const attempt = () => quietly(() => connectorToken().catch((e: Error) => e.message));
     const reason = await attempt();
-    for (const code of [/401/, /invalid_client/, /AADSTS700213/]) assert.match(String(reason), code);
-    await attempt();
-    await atTime(59_000, attempt);
-    assert.equal(signIns.length, 1, "requests within 60 seconds");
-    assert.equal(logs.length - first, 1, "log lines");
-    for (const text of [String(reason), ...logs.slice(first)]) {
-      assert.ok(!text.includes(TENANT) && !text.includes(USER), "the reason names an ID");
-    }
+    for (const code of [/401/, /invalid_client/, /AADSTS700213/]) assert.match(reason, code);
+    assert.ok(!reason.includes(TENANT) && !reason.includes(USER), "the reason names an ID");
+    assert.equal(await attempt(), "bot-token");
   });
 
   await check("the token of the managed identity signs the bot in", async () => {
-    entraError = null;
     signIns.length = 0;
     identityScopes.length = 0;
-    const tokens = await atTime(61_000, () => Promise.all([connectorToken(), connectorToken()]));
+    const tokens = await Promise.all([connectorToken(), connectorToken()]);
     assert.deepEqual(tokens, ["bot-token", "bot-token"]);
     assert.deepEqual(identityScopes, ["api://AzureADTokenExchange/.default"]);
     assert.deepEqual(signIns, [
@@ -418,9 +418,19 @@ function fakeModule(path: string, exports: object) {
   load.cache[file] = fake;
 }
 
-type Post = { url: string; authorization: string | null; type: string; text: string };
+type Post = {
+  url: string;
+  authorization: string | null;
+  type: string;
+  text?: string;
+  entities?: { streamType: string }[];
+};
 const posts: Post[] = [];
-let connectorError: { status: number; body: object } | null = null;
+type Reply = Response | Promise<Response> | null;
+const accept = (): Reply => null;
+/** What the Bot Connector answers instead of its usual reply. An error is a broken connection. */
+type Answer = (post: Post, signal?: AbortSignal | null) => Reply;
+let connectorReply: Answer = accept;
 /** Bot Framework keys and the Bot Connector. Every other address is an error. */
 function fakeNetwork(keys: Keys) {
   globalThis.fetch = async (input, init) => {
@@ -428,11 +438,27 @@ function fakeNetwork(keys: Keys) {
     if (url.endsWith("/.well-known/openidconfiguration")) return Response.json({ jwks_uri: KEYS_URL });
     if (url === KEYS_URL) return Response.json(keys.jwks);
     if (!url.startsWith(SERVICE_URL)) throw new Error("unexpected request");
-    const body = JSON.parse(String(init?.body)) as { type: string; text: string };
-    posts.push({ url, authorization: new Headers(init?.headers).get("authorization"), ...body });
-    if (connectorError) return Response.json(connectorError.body, { status: connectorError.status });
-    return Response.json({ id: "stream-1" });
+    const body = JSON.parse(String(init?.body)) as Pick<Post, "type" | "text" | "entities">;
+    const post = { url, authorization: new Headers(init?.headers).get("authorization"), ...body };
+    posts.push(post);
+    return connectorReply(post, init?.signal) ?? Response.json({ id: "stream-1" });
   };
+}
+
+/** The waits that the code under test asked for, in milliseconds. They end at once. */
+const waits: number[] = [];
+async function withoutWaiting<T>(run: () => Promise<T>): Promise<T> {
+  const real = globalThis.setTimeout;
+  const atOnce = (done: () => void, ms = 0) => {
+    waits.push(ms);
+    return real(done, 0);
+  };
+  Object.assign(globalThis, { setTimeout: atOnce });
+  try {
+    return await run();
+  } finally {
+    globalThis.setTimeout = real;
+  }
 }
 
 async function checkEndpoint(keys: Keys) {
@@ -513,14 +539,16 @@ async function checkEndpoint(keys: Keys) {
     );
   /** Sends one signed activity and runs the background work as the server would. */
   async function send(activity: object) {
-    posts.length = tasks.length = stored.length = loadedFrom.length = storedIn.length = 0;
+    posts.length = tasks.length = stored.length = loadedFrom.length = storedIn.length = waits.length = 0;
     const response = await post(JSON.stringify(activity), await bearer(keys));
     const sentBefore = posts.length;
     const scheduled = tasks.length;
-    await quietly(async () => {
-      for (const task of tasks.splice(0)) await task();
-    });
-    const finals = posts.filter((p) => p.type === "message").map((p) => p.text);
+    await quietly(() =>
+      withoutWaiting(async () => {
+        for (const task of tasks.splice(0)) await task();
+      }),
+    );
+    const finals = posts.filter((p) => p.type === "message").map((p) => p.text ?? "");
     return { status: response.status, body: await response.text(), sentBefore, scheduled, finals };
   }
 
@@ -539,6 +567,22 @@ async function checkEndpoint(keys: Keys) {
     assert.deepEqual(await get(), { configured: false, outboundAuth: "not-configured" });
     assert.equal((await post(JSON.stringify(message(QUESTION)))).status, 503);
     process.env.AZURE_CLIENT_ID = OTHER;
+  });
+  await check("GET repeats a failed sign-in for 60 seconds with one log line, messages do not wait", async () => {
+    const state = async () => (await (await route.GET()).json()).outboundAuth;
+    entraError = refusal();
+    signIns.length = 0;
+    const first = logs.length;
+    const states = await quietly(async () => [
+      ...(await Promise.all([state(), state()])),
+      await atTime(59_000, state),
+    ]);
+    entraError = null;
+    assert.deepEqual(states, ["failed", "failed", "failed"]);
+    assert.deepEqual([signIns.length, logs.length - first], [1, 1], "sign-ins and log lines");
+    assert.equal(await quietly(state), "failed");
+    assert.equal((await send(message(""))).finals.length, 1);
+    assert.equal(await quietly(state), "ok", "after a message got a token");
   });
   await check("POST refuses invalid JSON with 400", async () => {
     for (const body of ["{", "null", "1"]) assert.equal((await post(body)).status, 400, body);
@@ -606,12 +650,14 @@ async function checkEndpoint(keys: Keys) {
   });
   await check("a refusal by Teams is logged with its status and code only", async () => {
     const details = `User ${USER} is not in ${TENANT}`;
-    connectorError = { status: 403, body: { error: { code: "BotNotInConversationRoster\n{}", message: details } } };
+    const error = { code: "BotNotInConversationRoster\n{}", message: details };
+    connectorReply = () => Response.json({ error }, { status: 403 });
     const first = logs.length;
     await send(message(QUESTION));
-    connectorError = null;
-    assert.ok(logs.length > first, "nothing was logged");
-    for (const line of logs.slice(first)) {
+    connectorReply = accept;
+    const lines = logs.slice(first).filter((line) => !line.startsWith("{"));
+    assert.ok(lines.length > 0, "nothing was logged");
+    for (const line of lines) {
       assert.ok(!line.includes(USER) && !line.includes(TENANT), "a log line has an ID of the reply");
       assert.match(line, /sendActivity failed \(403 BotNotInConversationRoster\)/);
     }
@@ -653,11 +699,293 @@ async function checkEndpoint(keys: Keys) {
       assert.deepEqual({ loadedFrom, storedIn }, { loadedFrom: [`web-${webId}`], storedIn: [`web-${webId}`] });
     }
   });
+  let chats = 0;
+  /** "Add" in a new chat, because the bot greets once if Teams reports it twice. */
+  const added = (changes: object = { type: "conversationUpdate", membersAdded: [{ id: "28:test-bot" }] }) =>
+    message("", { conversation: { id: `${CONVERSATION}-${++chats}`, conversationType: "personal" }, ...changes });
+  const installed = { type: "installationUpdate", action: "add" };
   await check("the bot greets once when it is added", async () => {
-    const added = { type: "conversationUpdate", membersAdded: [{ id: "28:test-bot" }] };
-    const { status, scheduled, finals } = await send(message("", added));
+    const { status, scheduled, finals } = await send(added());
     assert.deepEqual([status, scheduled, finals.length], [200, 1, 1]);
     assert.match(finals[0], /Insight Assistant/);
+  });
+  await check("the bot greets once for each time it is added, whichever event reports it", async () => {
+    const update = added();
+    const install = { ...update, membersAdded: undefined, ...installed };
+    for (const [offsetMs, first, second] of [[0, install, update], [11_000, update, install]] as const) {
+      const greetings = await atTime(offsetMs, async () => [await send(first), await send(second)]);
+      assert.deepEqual(greetings.map(({ status, finals }) => [status, finals.length]), [[200, 1], [200, 0]]);
+    }
+    for (const action of ["remove", "upgrade"]) {
+      assert.deepEqual((await send(added({ ...installed, action }))).finals, [], action);
+    }
+  });
+
+  /** Reports one "Add" twice. The second event comes offsetMs later, while Teams handles the first try of the text. */
+  async function addedTwice(offsetMs: number, ...replies: Answer[]) {
+    const first = added();
+    const realNow = Date.now;
+    let second: Promise<void> | undefined;
+    connectorReply = async (sentText, signal) => {
+      const reply = replies.shift();
+      if (!second) {
+        const token = await bearer(keys);
+        Date.now = () => realNow() + offsetMs;
+        await post(JSON.stringify({ ...first, membersAdded: undefined, ...installed }), token);
+        second = Promise.all(tasks.splice(0).map((task) => task())).then(() => {});
+      }
+      return (await reply?.(sentText, signal)) ?? Response.json({ id: "message-1" });
+    };
+    try {
+      await quietly(() =>
+        withoutWaiting(async () => {
+          await send(first);
+          await second;
+        }),
+      );
+    } finally {
+      Date.now = realNow;
+      connectorReply = accept;
+    }
+    return posts.length;
+  }
+  await check("a second event during the first try greets only if the first text fails for good", async () => {
+    const refusedText: Answer = () => Response.json({}, { status: 400 });
+    const later: Answer = () => Response.json({}, { status: 503 });
+    assert.equal(await addedTwice(0), 1, "the first text arrives");
+    assert.equal(await addedTwice(0, later, later), 3, "the first text arrives at its third try");
+    assert.equal(await addedTwice(12_000, later), 2, "the first text arrives late");
+    assert.equal(await addedTwice(0, refusedText), 2, "the first text is refused");
+    assert.equal(await addedTwice(0, later, later, later, later, later), 6, "both texts need new tries");
+  });
+  await check("a second event after a failed welcome text greets, a third one does not", async () => {
+    const event = added();
+    connectorReply = () => Response.json({}, { status: 400 });
+    await send(event);
+    connectorReply = accept;
+    assert.deepEqual([(await send(event)).finals.length, (await send(event)).finals.length], [1, 0]);
+  });
+
+  let users = 0;
+  /** A question of a new user, so that the limit per user does not count it. */
+  const question = () => message(QUESTION, { from: { id: `29:user-${++users}`, name: NAME } });
+  const refusedWith = (status: number, headers?: HeadersInit) => () =>
+    Response.json({ error: { code: "Test" } }, { status, headers });
+  const broken = () => {
+    throw new TypeError("fetch failed");
+  };
+  /** Gives the replies one after the other to the posts that match, then the usual reply. */
+  const inTurn = (matches: (post: Post) => boolean, ...replies: Answer[]): Answer => {
+    return (post, signal) => (matches(post) ? (replies.shift()?.(post, signal) ?? null) : null);
+  };
+  /** The time limits that ended a request without an answer, in milliseconds. */
+  const ended: number[] = [];
+  const silent: Answer = (_post, signal) => {
+    const limit = signal && limits.get(signal);
+    if (!limit) throw new Error("this request would wait without a time limit");
+    ended.push(limit);
+    throw new DOMException("timed out", "TimeoutError");
+  };
+  /** The posts in short: "typing", "message", or the stream type for a part of a stream. */
+  const sent = () => posts.map((p) => p.entities?.[0].streamType ?? p.type);
+  const isMessage = (post: Post) => post.type === "message";
+  const isFinal = (post: Post) => post.entities?.[0].streamType === "final";
+
+  const momentary: [name: string, reply: () => Reply][] = [
+    ...[401, 403, 412, 429, 502, 503, 504].map((status): [string, () => Reply] => [
+      `a message refused with ${status}`,
+      refusedWith(status),
+    ]),
+    ["a message with a broken connection", broken],
+  ];
+  for (const [name, reply] of momentary) {
+    await check(`${name} is sent again after 1, 2 and 4 seconds, then no more`, async () => {
+      connectorReply = inTurn(isMessage, reply);
+      await send(added());
+      assert.deepEqual([sent(), waits], [["message", "message"], [1000]]);
+      connectorReply = reply;
+      await send(added());
+      connectorReply = accept;
+      assert.deepEqual([sent(), waits], [Array(4).fill("message"), [1000, 2000, 4000]]);
+    });
+  }
+  await check("a message refused for good is not sent again", async () => {
+    for (const status of [400, 404, 413, 500]) {
+      connectorReply = refusedWith(status);
+      await send(added());
+      connectorReply = accept;
+      assert.deepEqual(sent(), ["message"], String(status));
+    }
+  });
+  await check("the wait is the one that Teams names, at most 10 seconds", async () => {
+    const replies = ["3", "60", "soon"].map((value) => refusedWith(429, { "retry-after": value }));
+    connectorReply = inTurn(isMessage, ...replies);
+    await send(added());
+    connectorReply = accept;
+    assert.deepEqual(waits, [3000, 10_000, 4000]);
+  });
+  await check("only a 401 asks for a new token", async () => {
+    for (const [status, different] of [[401, 2], [503, 1]]) {
+      credentials.length = 0;
+      connectorReply = inTurn(isMessage, refusedWith(status));
+      await send(added());
+      connectorReply = accept;
+      assert.equal(new Set(credentials).size, different, String(status));
+    }
+  });
+  await check("a failed sign-in counts like no reply, with one log line for each try", async () => {
+    const run = async (activity: object, ...turns: (Error | null)[]) => {
+      entraTurns.push(...turns);
+      signIns.length = 0;
+      const first = logs.length;
+      await send(activity);
+      return logs.slice(first).filter((line) => line.includes("connector token request failed")).length;
+    };
+    assert.equal(await run(added(), refusal()), 1);
+    assert.deepEqual([sent(), waits], [["message"], [1000]]);
+    entraError = refusal();
+    const lines = await run(added());
+    entraError = null;
+    assert.deepEqual([lines, signIns.length, sent(), waits], [4, 4, [], [1000, 2000, 4000]]);
+  });
+  await check("a sign-in that fails for the typing sign or for a part does not stop the answer", async () => {
+    for (const turns of [[refusal()], [null, refusal()], [refusal(), refusal(), refusal()]]) {
+      entraTurns.push(...turns);
+      const { finals } = await send(question());
+      assert.deepEqual([finals, entraTurns.length], [["Answer"], 0]);
+      assert.equal(stored.length, 2, "stored messages");
+    }
+  });
+  await check("a part of a growing answer asks for a token only once", async () => {
+    entraTurns.push(null, refusal());
+    signIns.length = 0;
+    await send(question());
+    assert.deepEqual([sent(), signIns.length, waits], [["typing", "message"], 3, []]);
+  });
+  await check("after a 401 the old credential stays until a new one has a token", async () => {
+    connectorReply = inTurn(isMessage, refusedWith(401));
+    credentials.length = 0;
+    entraTurns.push(null, refusal());
+    await send(added());
+    const [old, failed, renewed] = credentials;
+    assert.deepEqual([sent(), waits], [["message", "message"], [1000, 2000]]);
+    assert.equal(new Set([old, failed, renewed]).size, 3, "each try after the 401 asks with a new credential");
+    connectorReply = inTurn(isMessage, refusedWith(401));
+    entraTurns.push(null, refusal(), refusal(), refusal());
+    await send(added());
+    connectorReply = accept;
+    credentials.length = 0;
+    await send(added());
+    assert.ok(credentials.length === 1 && credentials[0] === renewed, "the last one that had a token");
+  });
+  await check("a refused part of a growing answer is not sent again", async () => {
+    connectorReply = inTurn((p) => p.entities?.[0].streamType === "streaming", refusedWith(503));
+    await send(question());
+    connectorReply = accept;
+    assert.deepEqual(sent(), ["typing", "streaming", "message"]);
+  });
+  await check("the end of a stream is sent again, but after a 403 the answer is a normal message", async () => {
+    connectorReply = inTurn(isMessage, refusedWith(503));
+    await send(question());
+    assert.deepEqual(sent(), ["typing", "streaming", "final", "final"]);
+    connectorReply = inTurn(isMessage, refusedWith(403), refusedWith(403));
+    const { finals } = await send(question());
+    connectorReply = accept;
+    assert.deepEqual(sent(), ["typing", "streaming", "final", "message", "message"]);
+    assert.deepEqual(finals, ["Answer", "Answer", "Answer"]);
+  });
+  await check("an end of a stream that arrived although its reply was lost is not shown twice", async () => {
+    const completed = { message: "Content stream is not allowed on an already completed streamed message" };
+    const error = { code: "ContentStreamNotAllowed", ...completed };
+    connectorReply = inTurn(isFinal, refusedWith(504), () => Response.json({ error }, { status: 403 }));
+    await send(question());
+    connectorReply = accept;
+    assert.deepEqual(sent(), ["typing", "streaming", "final", "final"]);
+    assert.equal(stored.length, 2, "stored messages");
+  });
+  await check("a request without an answer ends after 15 seconds, and the answer still arrives", async () => {
+    const isPart = (post: Post) => post.entities?.[0].streamType === "streaming";
+    const cases: [matches: (post: Post) => boolean, posts: string[]][] = [
+      [isPart, ["typing", "streaming", "message"]],
+      [isFinal, ["typing", "streaming", "final", "final"]],
+      [(post) => post.type === "typing" && !post.entities, ["typing", "streaming", "final"]],
+    ];
+    for (const [matches, expected] of cases) {
+      ended.length = 0;
+      connectorReply = inTurn(matches, silent);
+      const { finals } = await send(question());
+      connectorReply = accept;
+      assert.deepEqual([sent(), ended, finals.at(-1)], [expected, [15_000], "Answer"]);
+    }
+  });
+  await check("text that came in during a slow part does not cause one more part for each word", async () => {
+    const realNow = Date.now;
+    let slowParts = 0;
+    agentStream = () => streamOf(text("One "), text("two "), text("three"), finish("stop"));
+    connectorReply = (post) => {
+      if (post.entities?.[0].streamType !== "streaming") return null;
+      const late = ++slowParts * 15_000;
+      Date.now = () => realNow() + late;
+      return null;
+    };
+    try {
+      await send(question());
+    } finally {
+      Date.now = realNow;
+      agentStream = fullAnswer;
+      connectorReply = accept;
+    }
+    assert.deepEqual(sent(), ["typing", "streaming", "final"]);
+  });
+  await check("a typing sign comes first, and the answer does not depend on it", async () => {
+    await send(question());
+    const { url, authorization, ...sign } = posts[0];
+    assert.deepEqual([url, authorization], [posts[1].url, "Bearer bot-token"]);
+    assert.deepEqual(sign, { type: "typing" });
+    const first = logs.length;
+    connectorReply = inTurn((p) => p.type === "typing" && !p.entities, refusedWith(503));
+    const refused = await send(question());
+    assert.deepEqual([sent(), refused.finals], [["typing", "streaming", "final"], ["Answer"]]);
+    assert.ok(logs.slice(first).some((line) => /typing.*sendActivity failed \(503 Test\)/.test(line)), "no log line");
+    connectorReply = inTurn((p) => p.type === "typing" && !p.entities, () => new Promise(() => {}));
+    const unanswered = await send(question());
+    connectorReply = accept;
+    assert.deepEqual(unanswered.finals, ["Answer"]);
+  });
+  await check("the final text contains every part before it, and no part is empty", async () => {
+    agentStream = () => streamOf(text("\n"), text("Two \n"), text("surveys\n"), finish("stop"));
+    await send(question());
+    agentStream = fullAnswer;
+    assert.deepEqual(posts.slice(1).map((p) => p.text), ["Two", "Two \nsurveys"]);
+  });
+  await check("the log has one line for each accepted activity and each welcome text", async () => {
+    const lines = async (activity: object) => {
+      const first = logs.length;
+      await send(activity);
+      return logs.slice(first).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+    };
+    const accepted = (type: string, action?: string) => ({
+      event: "activity",
+      surface: "teams",
+      type,
+      ...(action && { action }),
+    });
+    const update = (changes: object) => message("", { type: "conversationUpdate", ...changes });
+    const welcome = { event: "welcome", surface: "teams" };
+    assert.deepEqual(await lines(question()), [accepted("message")]);
+    assert.deepEqual(await lines(message("", { from: question().from })), [accepted("message"), welcome]);
+    assert.deepEqual(await lines(added()), [accepted("conversationUpdate", "bot-added"), welcome]);
+    const others = [{ id: "29:other" }];
+    assert.deepEqual(await lines(update({ membersAdded: others })), [accepted("conversationUpdate", "member-added")]);
+    assert.deepEqual(await lines(update({ membersRemoved: others })), [
+      accepted("conversationUpdate", "member-removed"),
+    ]);
+    assert.deepEqual(await lines(update({})), [accepted("conversationUpdate", "other")]);
+    assert.deepEqual(await lines(added(installed)), [accepted("installationUpdate", "add"), welcome]);
+    connectorReply = refusedWith(403);
+    const refused = await lines(added());
+    connectorReply = accept;
+    assert.deepEqual(refused, [accepted("conversationUpdate", "bot-added")], "a welcome text that was not sent");
   });
   await check("message 21 of one user is refused with a sentence, other users are not", async () => {
     const from = (aadObjectId: string) => message("", { from: { id: "29:other", name: NAME, aadObjectId } });
