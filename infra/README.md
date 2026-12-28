@@ -1,6 +1,6 @@
 # Azure resources of the demo app
 
-This folder describes all Azure resources of the demo app as one template. One command creates or updates them.
+This folder describes all Azure resources of the demo app as one template. One command creates or updates them. For the app itself read [../README.md](../README.md), for the Teams bot read [../teams/README.md](../teams/README.md).
 
 This repository is public. Never write an ID of a tenant, a subscription, an app or a person into it, and never an e-mail address.
 
@@ -8,7 +8,7 @@ This repository is public. Never write an ID of a tenant, a subscription, an app
 |---|---|
 | `main.json` | The template (ARM JSON). It creates the resource group and everything inside it |
 | `main.parameters.json` | The values that are live or will be live after the next run |
-| `approved-resources.txt` | The 32 approved resources and the allowed replacements |
+| `approved-resources.txt` | The 33 approved resources and the allowed replacements |
 | `sign-in.sh` | Switches the sign-in for the web pages on and off. See "Sign-in for the web pages" |
 
 A question goes from the web chat or the Teams bot to the web app, then to Azure AI Gateway (the proxy), then to the model in Microsoft Foundry. The app signs in with its managed identity, an Azure identity without a password.
@@ -40,7 +40,7 @@ A question goes from the web chat or the Teams bot to the web app, then to Azure
      --query "value[?name.value=='B1'].{usage:currentValue, limit:limit}" -o table 2>&1 | mask
    ```
 
-   Go on only if the limit is higher than the usage. The preview and `az deployment sub validate` do not check this. On 2026-12-26 the limit in West US 3 was 30 with 0 used, and the limit in East US 2 was 0. So the plan and the web app are in West US 3. The user approved this on 2026-12-26. Another region or a larger plan needs a new yes.
+   Go on only if the limit is higher than the usage. The preview and `az deployment sub validate` do not check this. On 2026-12-26 the limit in West US 3 was 30 with 0 used, and the limit in East US 2 was 0. So the plan and the web app are in West US 3. The owner of the demo approved this on 2026-12-26. Another region or a larger plan needs a new approval.
 
 ## Commands
 
@@ -90,10 +90,15 @@ az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --validation-l
 
 ## Order of the first runs
 
+This was done on 2026-12-26. You need it again only if you create everything new.
+
 1. Preview.
 2. Run with `dayCostLimitUsd=0.01`. This tests if the gateway really stops at the dollar limit.
 3. Set `deployBudget` to `false` in `main.parameters.json`, because the budget now exists. Commit it.
-4. Add the trust rule to the Entra app, so that the bot can sign in with the identity of the app.
+4. Add the trust rule to the Entra app, so that the bot can sign in with the identity of the app. Azure calls it a federated credential. [Microsoft describes the steps](https://learn.microsoft.com/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity). The values:
+   - Issuer: `https://login.microsoftonline.com/<tenant ID>/v2.0`
+   - Subject: the result `appIdentityPrincipalId` of the run
+   - Audience: `api://AzureADTokenExchange`
 5. Send small streamed calls until the gateway answers 403 with `LLM cost quota is exceeded`.
 6. Test the month limit in the same way with `monthCostLimitUsd=0.01` and the normal day limit. Wait four minutes after the run. The money counted so far stays, so the next small call must get 403. On 2026-12-26 a call two minutes after the run still passed, and the next one after three and a half minutes got 403.
 7. Run again with the values of the file.
@@ -111,8 +116,8 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 | `reasoningEffort` | low | | `medium` if the answers are too weak |
 | `modelCapacity` | 100 | | 50 or 30 if Azure refuses 100 |
 | `modelName`, `modelVersion` | `gpt-5.4`, `2026-03-05` | | Always change both together. The first choice was `gpt-5.6-terra`, `2026-07-09`. Azure refuses it for this subscription at the moment. Do not run validate, a preview or a deployment with it before Microsoft has lifted the block. The static check is allowed. Read "Change of the model" first |
-| `contentFilterName` | `Microsoft.DefaultV2` | | `survey-text` only after the user said yes. Read "Content filter" first |
-| `webLocation` | `westus3` | | Approved by the user on 2026-12-26 for the plan and the web app. Do not change it any more: it is possible only while plan and web app do not exist |
+| `contentFilterName` | `Microsoft.DefaultV2` | | `survey-text` only after the owner said yes. Read "Content filter" first |
+| `webLocation` | `westus3` | | Approved by the owner on 2026-12-26 for the plan and the web app. Do not change it any more: it is possible only while plan and web app do not exist |
 
 `directFoundry` stays `false`. With `true` the app goes around the gateway and the dollar limits do not work. This needs a new approval. Going back to `false` does not remove the extra role from the app.
 
@@ -120,7 +125,7 @@ The first run and all later runs use the same content filter, `Microsoft.Default
 
 The model uses `Microsoft.DefaultV2`, the default filter of Microsoft. It blocks content of medium and high severity. The template also creates the filter `survey-text`, but no model uses it.
 
-`survey-text` blocks only high severity, because survey citations describe neglect and injuries. It also does not name the two checks for protected material, which the default filter has. So it blocks less than the default and needs the user's yes. Use it only if a test shows that the default filter blocks survey texts. Azure accepts it for the model only when it already exists, so it is not possible in the first run.
+`survey-text` blocks only high severity, because survey citations describe neglect and injuries. It also does not name the two checks for protected material, which the default filter has. So it blocks less than the default and needs the approval of the owner. Use it only if a test shows that the default filter blocks survey texts. Azure accepts it for the model only when it already exists, so it is not possible in the first run.
 
 Do not "correct" the value `High` in the template. `severityThreshold` `High` blocks only high severity. The Foundry portal calls the same setting blocking level `Low`.
 
@@ -138,11 +143,11 @@ If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the sam
 
 ## Sign-in for the web pages
 
-Prepared on 2026-12-26. It needs the yes of the user before somebody switches it on. Until then everybody can open the web pages.
+Approved and switched on on 2026-12-28.
 
 Azure App Service asks for the sign-in, in front of the app. The app has no code for it. There is no password: the registration `app-pruitthealth-web` in Microsoft Entra only receives the ID token of the person who signs in. Without a credential, App Service uses the OAuth 2.0 implicit flow. Microsoft does not recommend this flow. This demo uses it because it needs no password and no new app setting. The alternative without a password is a managed identity as the credential (app setting `OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID`).
 
-First deploy this version of the app to `azure/dev`, then switch the sign-in on. Older versions do not say when a sign-in has ended, and they could count all visitors as one.
+The sign-in needs commit `5918369` of the app or a newer one. The live app has it. Older versions do not say when a sign-in has ended, and they could count all visitors as one.
 
 ```bash
 bash infra/sign-in.sh check   # shows what is there, changes nothing
@@ -166,9 +171,9 @@ What stays open:
 | `/api/messages` | Teams sends the messages for the bot there. The app checks the token of each message itself |
 | `/api/health` | The health check of App Service and the deployment read it. It shows only the state and the commit |
 
-Everything else is closed, also `/api/poc-draft`. A flow in Copilot Studio or Power Automate that calls it needs a token then.
+Everything else is closed.
 
-The commands for the template above do not name `webAuthAppId`, and then the template leaves the sign-in as it is, on or off. With `webAuthAppId` the template writes the same setting as the script, but it does not test it. Use it only to create the web app again, after the yes and after `on` has worked once. Add it at the end of the parameters:
+The commands for the template above do not name `webAuthAppId`, and then the template leaves the sign-in as it is, on or off. With `webAuthAppId` the template writes the same setting as the script, but it does not test it. Use it only to create the web app again. Add it at the end of the parameters:
 
 ```bash
 webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" --query '[].appId' -o tsv)"
@@ -180,7 +185,7 @@ webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" 
 - The same person must run it again. Three roles belong to the person who ran it first, and Azure does not let a role move to another person. With another account the run fails with `RoleAssignmentUpdateNotPermitted`. The same error comes if somebody deleted and created an identity or the gateway again. Then the old role assignment must be deleted first, and that needs an approval.
 - In a new month `deployBudget` must be `false`. Azure does not accept a start date in a past month. If the budget was never created, write the first day of the new month into `budgetStartDate`.
 - Always use the same Entra app for the bot.
-- Create the GitHub environment `azure-dev` with the branch rule `azure/dev` before you set the variable `AZURE_DEPLOY`. The deploy identity has rights only on this web app, but it can read the app settings there, and the code that it deploys runs with the identity of the app. The branch rule is the protection.
+- The GitHub environment `azure-dev` with the branch rule `azure/dev` and the variable `AZURE_DEPLOY` exist. If you ever create them again, create the environment with its rule first. The deploy identity has rights only on this web app, but it can read the app settings there, and the code that it deploys runs with the identity of the app. The branch rule is the protection.
 - The shared keys of the log workspace are switched off. The preview does not show this. Read `features.disableLocalAuth` of the workspace back after the run. It must be `true`. After the first run, check that the logs of the web app arrive.
 - Each run writes the complete list of app settings and all tags. Something that somebody added by hand in the portal is lost. Add it to the template instead.
 - A run restarts the web app if an app setting changes, for example `modelCallsPerDay`. Do not run it during a demo. The first runs took 7 to 12 minutes, almost all of it for the Foundry resource. The model answers during that time. Three later runs on 2026-12-26 took about two minutes each. The app stayed reachable, because Azure starts the new server before it stops the old one.
@@ -194,12 +199,23 @@ webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" 
   - `deploymentEnvironment` of the Teams channel. The template does not set it.
   - `Create` of `publicNetworkAccess` for the bot. The template sets it each time, but Azure does not return this value.
 
+## Read the logs
+
+The log of the web app goes to the workspace `log-pruitthealth-demo-dev` and stays there for 30 days. This shows the newest 20 lines. It needs the extension `log-analytics` of the Azure CLI and the lines from "Commands":
+
+```bash
+W="$(az resource show -g rg-pruitthealth-demo-dev -n log-pruitthealth-demo-dev \
+  --resource-type Microsoft.OperationalInsights/workspaces --query properties.customerId -o tsv)"
+az monitor log-analytics query -w "$W" -o table --analytics-query \
+  'AppServiceConsoleLogs | where TimeGenerated > ago(1d) | top 20 by TimeGenerated | project TimeGenerated, ResultDescription' 2>&1 | mask
+```
+
 ## If something goes wrong
 
 - A run fails in the middle: read the error with `az deployment operation group list --resource-group rg-pruitthealth-demo-dev --name hosting --query "[?properties.provisioningState=='Failed'].properties.statusMessage" 2>&1 | mask`. Fix the cause and run the same command again. Finished resources stay.
 - Go back to older values: get the older file with `git checkout <commit> -- infra/main.parameters.json infra/main.json`, make a preview and run it. Before you run it, check that `deployBudget` is `false`.
 - Stop all model calls at once: run with `modelCallsPerDay=0`.
-- Go back to an older version of the app: this is not done here. Run the older GitHub Actions run again.
+- Go back to an older version of the app: this is not done here. Run the older GitHub Actions run again. GitHub allows this for 30 days after the first start of that run. Do not go back to a version before commit `5918369` while the sign-in is on. Such a version does not fit the sign-in, and its quick test fails. Without the sign-in everybody can open the app, so switch it off only after the owner said yes.
 
 The template never deletes a resource. After a change of the model, the old deployment and its alias stay. Deleting something needs its own approval. A deleted Foundry resource can also block its quota for up to 48 hours.
 

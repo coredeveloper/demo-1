@@ -1,48 +1,61 @@
-# SharePoint provisioning — Teams Copilot survey agent
+# SharePoint library for an older idea
 
-Stands up the SharePoint knowledge library that grounds the Copilot Studio agent
-(see `demo/03-teams-copilot-agent/` in the RFP folder). Turns the manual
-"drag PDFs into SharePoint + set permissions" step into one command.
+**The live app does not use this folder.** The live Teams bot reads its data from the app and needs no SharePoint. See [../../teams/README.md](../../teams/README.md).
 
-## 1. Generate the PDFs
+An earlier idea was an agent in Copilot Studio (the tool of Microsoft to build agents) that reads survey reports from SharePoint. The script `Deploy-SurveyLibrary.ps1` prepares SharePoint for that: it creates a library with folders, uploads 30 invented CMS-2567 reports and can set who may read which folder.
+
+## 1. Create the PDF files
+
+In the main folder of the repository, after `pnpm install`:
+
+```bash
+pnpm gen:pdfs
 ```
-node_modules/.bin/tsx scripts/gen-2567-pdfs.ts
-# -> scripts/out/2567/{FL,GA}/*.pdf  (30 synthetic CMS-2567 forms)
-```
 
-## 2. Prereqs (one time)
+The files are then in `scripts/out/2567/FL` and `scripts/out/2567/GA`. Git ignores this folder.
+
+## 2. Prepare once
+
+You need PowerShell 7.4 or newer, a SharePoint site and the right to change it.
+
 ```powershell
 Install-Module PnP.PowerShell -Scope CurrentUser
-# Modern PnP needs an app registration for interactive auth:
+# PnP signs in with its own app registration in Microsoft Entra:
 Register-PnPEntraIDAppForInteractiveLogin -ApplicationName "PnP-Provisioning" -Tenant <tenant>.onmicrosoft.com
 ```
-Create the Entra **security** groups + a couple of test users each (portal, or Microsoft.Graph):
+
+Only if each region gets its own readers: create two security groups in Microsoft Entra, add test users and note the Object ID of each group. The command is in the PowerShell module `Microsoft.Graph.Groups` and needs the permission `Group.ReadWrite.All`.
+
 ```powershell
 New-MgGroup -DisplayName 'srv-FL-surveyors' -MailEnabled:$false -SecurityEnabled:$true -MailNickname 'srvFLsurveyors'
 New-MgGroup -DisplayName 'srv-GA-surveyors' -MailEnabled:$false -SecurityEnabled:$true -MailNickname 'srvGAsurveyors'
 ```
-Note each group's **Object ID**.
 
-## 3. Run
+## 3. Run the script
+
+In the folder `scripts/provisioning`:
+
 ```powershell
-# Library + folders + upload only (RBAC inherited):
-./Deploy-SurveyLibrary.ps1 -SiteUrl https://<tenant>.sharepoint.com/sites/Compliance
+# Library, folders and files. Everybody who can read the site can read them:
+./Deploy-SurveyLibrary.ps1 -SiteUrl https://<tenant>.sharepoint.com/sites/<site> -ClientId '<ID of the PnP app>'
 
-# With per-region RBAC (the live boundary demo):
+# The same, and each group reads only its region:
 ./Deploy-SurveyLibrary.ps1 `
-  -SiteUrl https://<tenant>.sharepoint.com/sites/Compliance `
-  -ClientId '<pnp-app-client-id>' `
-  -RegionGroups @{ FL = '<fl-group-objectid>'; GA = '<ga-group-objectid>' }
+  -SiteUrl https://<tenant>.sharepoint.com/sites/<site> `
+  -ClientId '<ID of the PnP app>' `
+  -RegionGroups @{ FL = '<ID of the FL group>'; GA = '<ID of the GA group>' }
 ```
-This creates the `CMS-2567 Surveys` library, `FL`/`GA` folders, a `restricted-demo`
-folder (one FL survey readable only by the FL group), uploads the PDFs, and applies
-read permissions.
 
-## 4. Wire into Copilot Studio
-In Copilot Studio → your agent → **Knowledge → Add → SharePoint** → paste the library
-URL. Then publish to Teams. (See `demo/03-teams-copilot-agent/plan.md` Phases 2–4.)
+This creates the library `CMS-2567 Surveys` with the folders `FL`, `GA` and `restricted-demo`. The last one holds one report from Florida. With `-RegionGroups` only the FL group can read it.
+
+You can run the script again. It uses the same library and uploads the files again.
+
+## 4. Connect Copilot Studio
+
+In Copilot Studio, add the address of the library to the agent as a knowledge source of the type SharePoint. Then publish the agent to Teams.
+
+`POST /api/poc-draft` of the live app is closed without the Microsoft sign-in. A flow in Copilot Studio or Power Automate that calls it gets 401 unless it sends a token. This repository has no such flow.
 
 ## Notes
-- The RBAC block uses the Entra **security-group** claim format. For an M365/unified
-  group, switch the login prefix in `Grant-FolderRead` (commented in the script).
-- The script is idempotent on the library/folders; re-running re-uploads files.
+
+- The script sets the rights for a security group of Microsoft Entra. A Microsoft 365 group needs another form of the login name. See the comment in the function `Grant-FolderRead`.
