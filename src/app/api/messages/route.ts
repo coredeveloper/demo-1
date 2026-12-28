@@ -24,7 +24,7 @@ import { rateLimited } from "@/lib/rate-limit";
 import { readBody } from "@/lib/read-body";
 import { sendActivity, TeamsStreamer } from "@/lib/teams/connector";
 import { describeError, runAnswer } from "@/lib/teams/run";
-import { botConfigured, connectorToken } from "@/lib/teams/token";
+import { botConfigured, botSignsIn } from "@/lib/teams/token";
 import { validateTeamsRequest } from "@/lib/teams/validate";
 
 export const runtime = "nodejs";
@@ -36,6 +36,9 @@ const RUN_LIMIT_MS = 110_000;
 
 const MAX_BODY_BYTES = 256 * 1024;
 
+// Long enough for both events of one "Add", short enough for a real second "Add".
+const WELCOME_PAUSE_MS = 10_000;
+
 type TeamsActivity = {
   type?: string;
   text?: string;
@@ -45,7 +48,9 @@ type TeamsActivity = {
   conversation?: { id?: string; conversationType?: string; tenantId?: string };
   from?: { id?: string; name?: string; aadObjectId?: string };
   recipient?: { id?: string; name?: string };
+  action?: string;
   membersAdded?: { id?: string }[];
+  membersRemoved?: { id?: string }[];
   entities?: { type?: string; text?: string; mentioned?: { id?: string } }[];
   attachments?: unknown[];
   value?: unknown;
@@ -80,9 +85,57 @@ function cleanText(activity: TeamsActivity): string {
     .trim();
 }
 
+/** One line without text, names or IDs. */
+function log(event: "activity" | "welcome", details?: { type?: string; action?: string }) {
+  console.log(JSON.stringify({ event, surface: "teams", ...details }));
+}
+
+const botAdded = ({ membersAdded, recipient }: TeamsActivity) =>
+  Boolean(membersAdded?.some((m) => m.id && m.id === recipient?.id));
+
+/**
+ * Teams reports "Add" with both events. After an earlier removal it can be the
+ * installationUpdate alone, so each of them can bring the welcome text.
+ */
+const reportsAdd = (activity: TeamsActivity) =>
+  activity.type === "installationUpdate"
+    ? activity.action === "add"
+    : activity.type === "conversationUpdate" && botAdded(activity);
+
+/** For the log: what an installationUpdate or a conversationUpdate reports. */
+function whatHappened(activity: TeamsActivity): string | undefined {
+  if (activity.type === "installationUpdate") return activity.action;
+  if (activity.type !== "conversationUpdate") return undefined;
+  if (botAdded(activity)) return "bot-added";
+  if (activity.membersAdded?.length) return "member-added";
+  return activity.membersRemoved?.length ? "member-removed" : "other";
+}
+
 /** Starts after the response. Must be called while the request is handled. */
 function runInBackground(work: () => Promise<unknown>) {
   after(() => work().catch((e) => console.error("teams background task failed:", describeError(e))));
+}
+
+/** For each chat, when its last welcome text arrived. Rejected if it did not arrive. */
+const welcomes = new Map<string, Promise<number>>();
+
+/**
+ * Sends one welcome text for both events of one "Add". The second event waits for
+ * the text of the first one and sends its own only if that did not arrive.
+ */
+function welcome(serviceUrl: string, conversationId: string): Promise<number> {
+  const receivedAt = Date.now();
+  const earlier = welcomes.get(conversationId);
+  const send = async () => {
+    const arrivedAt = (await earlier?.catch(() => 0)) ?? 0;
+    if (receivedAt < arrivedAt + WELCOME_PAUSE_MS) return arrivedAt;
+    await sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME });
+    log("welcome");
+    return Date.now();
+  };
+  const arrival = send();
+  welcomes.set(conversationId, arrival);
+  return arrival;
 }
 
 /** Links this Teams user to the browser that shows the code. Returns the reply. */
@@ -128,6 +181,7 @@ async function handleMessage(activity: TeamsActivity) {
       return;
     }
     await streamer.finish(WELCOME);
+    log("welcome");
     return;
   }
 
@@ -138,6 +192,11 @@ async function handleMessage(activity: TeamsActivity) {
     await streamer.finish(await pair(pairMatch[1], userId, activity.from?.name));
     return;
   }
+
+  // Nobody waits for the typing sign, so it cannot delay or stop the answer.
+  sendActivity(serviceUrl, conversationId, { type: "typing" }).catch((e) =>
+    console.error("teams typing sign failed:", describeError(e)),
+  );
 
   // A generator, so that a failure before the stream starts gets the same reply.
   let threadKey = "";
@@ -177,38 +236,27 @@ export async function POST(req: Request) {
     console.warn("teams request refused:", verdict.reason);
     return new Response("unauthorized", { status: 401 });
   }
+  log("activity", { type: activity.type, action: whatHappened(activity) });
 
   if (activity.type === "message") {
     runInBackground(() => handleMessage(activity));
     return new Response(null, { status: 200 });
   }
 
-  if (
-    activity.type === "conversationUpdate" &&
-    activity.membersAdded?.some((m) => m.id && m.id === activity.recipient?.id) &&
-    activity.serviceUrl &&
-    activity.conversation?.id
-  ) {
+  if (reportsAdd(activity) && activity.serviceUrl && activity.conversation?.id) {
     const { serviceUrl } = activity;
     const conversationId = activity.conversation.id;
-    runInBackground(() =>
-      sendActivity(serviceUrl, conversationId, { type: "message", text: WELCOME }),
-    );
+    runInBackground(() => welcome(serviceUrl, conversationId));
     return new Response(null, { status: 200 });
   }
 
-  // Other activity types (typing, reactions, installationUpdate…) — ack only.
+  // Other activity types (typing, reactions…) — ack only.
   return new Response(null, { status: 200 });
 }
 
 export async function GET() {
   const configured = botConfigured();
-  const outboundAuth = configured
-    ? await connectorToken().then(
-        () => "ok",
-        () => "failed",
-      )
-    : "not-configured";
+  const outboundAuth = !configured ? "not-configured" : (await botSignsIn()) ? "ok" : "failed";
   return NextResponse.json({
     endpoint: "Microsoft Teams bot messaging endpoint",
     configured,

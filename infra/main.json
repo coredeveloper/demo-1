@@ -69,6 +69,12 @@
       "maxLength": 36,
       "metadata": { "description": "App ID of the Entra app of the bot. Give it on the command line and never write it into a file. securestring keeps it out of the deployment history." }
     },
+    "webAuthAppId": {
+      "type": "securestring",
+      "defaultValue": "",
+      "maxLength": 36,
+      "metadata": { "description": "App ID of the Entra app of the web sign-in. Give it on the command line like botAppId. Empty: the template leaves the sign-in of the web app as it is, on or off." }
+    },
     "deployBudget": {
       "type": "bool",
       "metadata": { "description": "true creates the budget. Set it to false when the budget exists." }
@@ -133,6 +139,7 @@
           "maxOutputTokens": { "value": "[parameters('maxOutputTokens')]" },
           "reasoningEffort": { "value": "[parameters('reasoningEffort')]" },
           "botAppId": { "value": "[parameters('botAppId')]" },
+          "webAuthAppId": { "value": "[parameters('webAuthAppId')]" },
           "deployBudget": { "value": "[parameters('deployBudget')]" },
           "budgetStartDate": { "value": "[parameters('budgetStartDate')]" },
           "alertEmail": { "value": "[parameters('alertEmail')]" },
@@ -156,6 +163,7 @@
             "maxOutputTokens": { "type": "int" },
             "reasoningEffort": { "type": "string" },
             "botAppId": { "type": "securestring" },
+            "webAuthAppId": { "type": "securestring" },
             "deployBudget": { "type": "bool" },
             "budgetStartDate": { "type": "string" },
             "alertEmail": { "type": "securestring" },
@@ -678,6 +686,38 @@
               }
             },
             {
+              "comments": "Sign-in for the web pages, only accounts of this tenant, without a password. Teams and the health check need the two free paths. sign-in.sh writes the same values.",
+              "condition": "[not(empty(parameters('webAuthAppId')))]",
+              "type": "Microsoft.Web/sites/config",
+              "apiVersion": "2024-04-01",
+              "name": "app-pruitthealth-demo-dev/authsettingsV2",
+              "dependsOn": [
+                "[resourceId('Microsoft.Web/sites', 'app-pruitthealth-demo-dev')]",
+                "[resourceId('Microsoft.Web/sites/config', 'app-pruitthealth-demo-dev', 'appsettings')]"
+              ],
+              "properties": {
+                "platform": { "enabled": true, "runtimeVersion": "~1" },
+                "globalValidation": {
+                  "requireAuthentication": true,
+                  "unauthenticatedClientAction": "RedirectToLoginPage",
+                  "redirectToProvider": "azureActiveDirectory",
+                  "excludedPaths": ["/api/messages", "/api/health"]
+                },
+                "identityProviders": {
+                  "azureActiveDirectory": {
+                    "enabled": true,
+                    "registration": {
+                      "openIdIssuer": "[format('https://login.microsoftonline.com/{0}/v2.0', tenant().tenantId)]",
+                      "clientId": "[parameters('webAuthAppId')]"
+                    },
+                    "login": { "loginParameters": ["prompt=select_account"] }
+                  }
+                },
+                "login": { "tokenStore": { "enabled": false } },
+                "httpSettings": { "requireHttps": true }
+              }
+            },
+            {
               "comments": "Azure Bot, free tier. It sends Teams messages to the web app.",
               "type": "Microsoft.BotService/botServices",
               "apiVersion": "2022-09-15",
@@ -697,7 +737,7 @@
               }
             },
             {
-              "comments": "Teams channel of the bot.",
+              "comments": "Teams channel of the bot. acceptedTerms repeats that the terms of Teams were accepted, so that a run does not take it away.",
               "type": "Microsoft.BotService/botServices/channels",
               "apiVersion": "2022-09-15",
               "name": "bot-pruitthealth-agent-dev/MsTeamsChannel",
@@ -705,7 +745,7 @@
               "dependsOn": ["[resourceId('Microsoft.BotService/botServices', 'bot-pruitthealth-agent-dev')]"],
               "properties": {
                 "channelName": "MsTeamsChannel",
-                "properties": { "isEnabled": true }
+                "properties": { "isEnabled": true, "acceptedTerms": true }
               }
             },
             {

@@ -44,7 +44,7 @@ Key files: `src/lib/agent/` (system prompt, both toolsets, agent) · `src/lib/te
 
 - ❌ No real Document Intelligence — the "extraction" panel reveals pre-staged JSON
 - ❌ No real FHIR server — Bundles are constructed in-process by `src/lib/mock-fhir.ts`
-- ❌ No authentication on the web UI — open demo (the Teams surface authenticates via Bot Framework JWTs)
+- ⚠️ No sign-in code in the app — Azure App Service can ask for a sign-in in front of it, see `infra/README.md` (the Teams surface authenticates via Bot Framework JWTs)
 - ❌ No database — mock data lives in memory; deterministic seed in `src/lib/mock-data.ts`
 - ⚠️ The `/trends` NLQ chat is still pre-canned (`src/lib/nlq-canned.ts`) — wiring it to `/api/agent` is the planned next step alongside the `/financial` dashboard
 

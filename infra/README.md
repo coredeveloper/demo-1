@@ -9,6 +9,7 @@ This repository is public. Never write an ID of a tenant, a subscription, an app
 | `main.json` | The template (ARM JSON). It creates the resource group and everything inside it |
 | `main.parameters.json` | The values that are live or will be live after the next run |
 | `approved-resources.txt` | The 32 approved resources and the allowed replacements |
+| `sign-in.sh` | Switches the sign-in for the web pages on and off. See "Sign-in for the web pages" |
 
 A question goes from the web chat or the Teams bot to the web app, then to Azure AI Gateway (the proxy), then to the model in Microsoft Foundry. The app signs in with its managed identity, an Azure identity without a password.
 
@@ -60,7 +61,7 @@ az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --template-fil
   --result-format ResourceIdOnly --no-pretty-print --exclude-change-types Ignore NoChange 2>&1 | mask
 ```
 
-Go on only if every line is Create, Deploy, Modify or Unsupported and is in `approved-resources.txt`. Stop if you see Delete.
+Go on only if every line is Create, Deploy, Modify or Unsupported and is in the approved part of `approved-resources.txt`. Stop if you see Delete.
 
 A preview without errors does not prove that the run will work. It does not check the limits of the gateway, the bot, the runtime of the web app or the quota for the plan. Check these after the run. It also hides empty lists, so it never shows `counterKey`.
 
@@ -83,6 +84,7 @@ Static check with sample values. It works without MFA and does not ask the Azure
 ```bash
 az deployment sub what-if --name pruitthealth-demo-dev -l eastus2 --validation-level Template --template-file infra/main.json \
   --parameters @infra/main.parameters.json --parameters botAppId=00000000-0000-0000-0000-000000000000 \
+  webAuthAppId=00000000-0000-0000-0000-000000000000 \
   alertEmail=alert@example.com teamTag=sample costCenterTag=sample 2>&1 | mask
 ```
 
@@ -134,6 +136,44 @@ If you change the model in the middle of a month, lower `monthCostLimitUsd` for 
 
 If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the same way for the rest of that day.
 
+## Sign-in for the web pages
+
+Prepared on 2026-12-26. It needs the yes of the user before somebody switches it on. Until then everybody can open the web pages.
+
+Azure App Service asks for the sign-in, in front of the app. The app has no code for it. There is no password: the registration `app-pruitthealth-web` in Microsoft Entra only receives the ID token of the person who signs in. Without a credential, App Service uses the OAuth 2.0 implicit flow. Microsoft does not recommend this flow. This demo uses it because it needs no password and no new app setting. The alternative without a password is a managed identity as the credential (app setting `OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID`).
+
+First deploy this version of the app to `azure/dev`, then switch the sign-in on. Older versions do not say when a sign-in has ended, and they could count all visitors as one.
+
+```bash
+bash infra/sign-in.sh check   # shows what is there, changes nothing
+bash infra/sign-in.sh on      # creates what is missing, switches on, tests from outside
+bash infra/sign-in.sh off     # switches off, keeps the registration
+```
+
+`on` and `off` restart the web app and take about 3 minutes. They need `az login` with a second factor. They do not touch the app settings. If a test after `on` fails, the script switches the sign-in off again. A longer test from outside, without a question to the model: `node scripts/smoke/smoke.mjs --url https://<address> --only closed`.
+
+Who can enter:
+
+- Every account of our own Entra tenant, also the guests of this tenant. Any other account gets an error page of Microsoft. Each person agrees once at the first sign-in.
+- Every app and service identity of the tenant that asks Entra for a token for this registration. It needs no permission for that. GitHub Actions does this in the job `smoke` with `id-pruitthealth-demo-deploy`.
+
+A sign-in lasts 8 hours. After that the chat window asks the user to reload the page.
+
+What stays open:
+
+| Path | Why |
+|---|---|
+| `/api/messages` | Teams sends the messages for the bot there. The app checks the token of each message itself |
+| `/api/health` | The health check of App Service and the deployment read it. It shows only the state and the commit |
+
+Everything else is closed, also `/api/poc-draft`. A flow in Copilot Studio or Power Automate that calls it needs a token then.
+
+The commands for the template above do not name `webAuthAppId`, and then the template leaves the sign-in as it is, on or off. With `webAuthAppId` the template writes the same setting as the script, but it does not test it. Use it only to create the web app again, after the yes and after `on` has worked once. Add it at the end of the parameters:
+
+```bash
+webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" --query '[].appId' -o tsv)"
+```
+
 ## Rules for every later run
 
 - Always use the same `--name` and `-l eastus2`. Azure refuses the same name with another location.
@@ -144,7 +184,7 @@ If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the sam
 - The shared keys of the log workspace are switched off. The preview does not show this. Read `features.disableLocalAuth` of the workspace back after the run. It must be `true`. After the first run, check that the logs of the web app arrive.
 - Each run writes the complete list of app settings and all tags. Something that somebody added by hand in the portal is lost. Add it to the template instead.
 - A run restarts the web app if an app setting changes, for example `modelCallsPerDay`. Do not run it during a demo. The first runs took 7 to 12 minutes, almost all of it for the Foundry resource. The model answers during that time. Three later runs on 2026-12-26 took about two minutes each. The app stayed reachable, because Azure starts the new server before it stops the old one.
-- After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template does not accept the terms of Teams for you.
+- After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template sets `acceptedTerms`, because the terms of Teams were accepted for this bot. Whoever runs it for a new bot accepts them with the run.
 - Changed limits need up to four minutes until they work. The money counted so far stays.
 - The preview cannot calculate values that Azure knows only after the creation. So it can show Modify for the app settings, the bot and the roles, although nothing changes.
 - For the full list of property changes, run the preview without `--result-format`. On 2026-12-26 it showed 20 lines with Modify and no other kind. Without a changed value in the file, only these differences are normal:

@@ -209,6 +209,20 @@ export function shownError(text: string): string {
   return /^\s*([[{<]|$)/.test(text) ? userMessageFor(undefined) : text;
 }
 
+const SIGN_IN_ENDED = "Your sign-in has ended. Reload the page to sign in again.";
+
+/**
+ * `fetch` for the routes of this app. After the end of a sign-in, App Service
+ * answers with 401 or with a redirect to Microsoft, which the browser would
+ * block without a reason. Stopped here, such a redirect has the status 0.
+ */
+export const appFetch: typeof fetch = async (input, init) => {
+  const res = await fetch(input, { ...init, redirect: "manual" });
+  return [0, 302, 401].includes(res.status)
+    ? Response.json({ error: SIGN_IN_ENDED }, { status: 401 })
+    : res;
+};
+
 /* ── pairing row of the window ─────────────────────────────────────── */
 
 export type Pairing = {
@@ -235,7 +249,7 @@ export function pairingAfter(
 /** A new pairing code, or the sentence that tells the user why there is none. */
 export async function requestPairCode(webId: string): Promise<Pick<Pairing, "code" | "error">> {
   try {
-    const res = await fetch("/api/pair", {
+    const res = await appFetch("/api/pair", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ webId }),

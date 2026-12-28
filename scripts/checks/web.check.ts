@@ -23,6 +23,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { z } from "zod";
 import { userMessageFor } from "../../src/lib/agent/errors";
 import {
+  appFetch,
   chatRequest,
   cleanMessages,
   isWebId,
@@ -774,6 +775,36 @@ async function checkWindow() {
     const shown = await askInBrowser(async () => Response.json({ error: "Please wait." }, { status: 429 }));
     assert.deepEqual([shown.status, shown.errorName], ["error", "Error"]);
     assert.equal(shownError(shown.error), "Please wait.");
+  });
+
+  await check("after the end of the sign-in, the window asks for a reload", async () => {
+    const sentence = "Your sign-in has ended. Reload the page to sign in again.";
+    const realFetch = globalThis.fetch;
+    const answers: [name: string, answer: () => Response][] = [
+      ["a redirect that the browser stopped", () => Response.error()], // status 0, like an opaque redirect
+      ["a redirect", () => new Response(null, { status: 302, headers: { location: "https://login.example/" } })],
+      ["a refusal of App Service", () => new Response("You do not have permission to view this directory or page.", { status: 401 })],
+    ];
+    try {
+      for (const [name, answer] of answers) {
+        const redirects: unknown[] = [];
+        globalThis.fetch = (async (_: unknown, init?: RequestInit) => {
+          redirects.push(init?.redirect);
+          return answer();
+        }) as typeof fetch;
+        const shown = await askInBrowser((req) => appFetch(req.url, { method: req.method }));
+        assert.deepEqual([shown.status, shown.errorName, shownError(shown.error)], ["error", "Error", sentence], name);
+        assert.deepEqual(await requestPairCode(WEB_ID), { error: sentence }, `pairing code, ${name}`);
+        assert.deepEqual(redirects, ["manual", "manual"], name);
+      }
+      globalThis.fetch = (async () => new Response("busy", { status: 429 })) as typeof fetch;
+      assert.equal(await (await appFetch("/api/agent")).text(), "busy", "other answers stay as they are");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    const dock = readFileSync("src/components/financial/agent-dock.tsx", "utf8");
+    assert.ok(dock.includes("fetch: appFetch,"), "the window uses it for questions");
+    assert.ok(dock.includes('await appFetch("/api/pair"'), "the window uses it for the state of the pairing");
   });
 
   // The window shows a text only for the name Error, otherwise the general sentence.
