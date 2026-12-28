@@ -65,7 +65,7 @@ Personas are only a display in the browser. They protect nothing: everyone who i
 
 **Surveys** (`lib/mock-data.ts`): 5 facilities in Florida and Georgia, 30 surveys, 16 F-tags. A fixed start value creates the same surveys each time. The dates count back from today, so the demo always looks fresh. The server builds the data again on each new day (`currentSurveys()`).
 
-- Fleming Island is a real nursing home with its real address. All survey results in the data are invented.
+- The five facilities have the names and towns of real nursing homes, and Fleming Island has its real address. All survey results in the data are invented. One finding text follows the sample report of Fleming Island.
 - The newest survey of Fleming Island is written by hand. Its finding F0880 has the grade L.
 - A POC is due 10 days after the survey.
 - Two surveys have a PDF: the newest one of Fleming Island and the newest one of Lafayette. Both PDFs are real CMS-2567 reports. The one at Lafayette is the report of another nursing home. All other surveys show a placeholder.
