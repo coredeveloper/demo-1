@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import Module, { createRequire } from "node:module";
+import { setTimeout as sleep } from "node:timers/promises";
 import { format } from "node:util";
 import {
   ClientAssertionCredential,
@@ -172,8 +173,8 @@ const signIns: { tenantId?: string; scope: string; assertion?: string }[] = [];
 /** Who asked for each token. A credential keeps its token, so only a new one gets a new token. */
 const credentials: unknown[] = [];
 let entraError: Error | null = null;
-/** The results of the next sign-ins, null is a token. After them, entraError counts. */
-const entraTurns: (Error | null)[] = [];
+/** The results of the next sign-ins: null is a token, "late" one after 300 ms. After them, entraError counts. */
+const entraTurns: (Error | "late" | null)[] = [];
 
 /** Replaces only the calls to Microsoft Entra ID and to the identity endpoint. */
 function fakeEntra() {
@@ -190,7 +191,8 @@ function fakeEntra() {
     credentials.push(this);
     signIns.push({ tenantId, scope: String(scope), assertion: await getAssertion() });
     const error = entraTurns.length > 0 ? entraTurns.shift() : entraError;
-    if (error) throw error;
+    if (error === "late") await sleep(300);
+    else if (error) throw error;
     return token("bot-token");
   };
   ClientSecretCredential.prototype.getToken = async (scope) => {
@@ -861,6 +863,26 @@ async function checkEndpoint(keys: Keys) {
     signIns.length = 0;
     await send(question());
     assert.deepEqual([sent(), signIns.length, waits], [["typing", "message"], 3, []]);
+  });
+  await check("a sign-in without an answer counts as failed after 15 seconds and does not hold up the answer", async () => {
+    // The credential does not get the limit, so only the waiting itself can end. Here it ends after 20 ms.
+    const recorded = AbortSignal.timeout;
+    AbortSignal.timeout = (ms) => recorded(ms === 15_000 ? 20 : ms);
+    const run = async (activity: object, ...turns: "late"[]) => {
+      entraTurns.push(...turns);
+      const first = logs.length;
+      const { finals } = await send(activity);
+      const ends = logs.slice(first).filter((line) => /token request failed \(TimeoutError/.test(line));
+      return { finals, ends: ends.length, waits: [...waits] };
+    };
+    try {
+      // The typing sign and the first part share one sign-in, the final message asks again.
+      assert.deepEqual(await run(question(), "late"), { finals: ["Answer"], ends: 2, waits: [] });
+      const { finals, ...tries } = await run(added(), "late", "late");
+      assert.deepEqual([finals.length, tries], [1, { ends: 2, waits: [1000, 2000] }]);
+    } finally {
+      AbortSignal.timeout = recorded;
+    }
   });
   await check("after a 401 the old credential stays until a new one has a token", async () => {
     connectorReply = inTurn(isMessage, refusedWith(401));

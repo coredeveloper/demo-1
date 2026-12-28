@@ -20,6 +20,7 @@ import { tokenFor } from "@/lib/azure-credential";
 const EXCHANGE_SCOPE = "api://AzureADTokenExchange/.default";
 const CONNECTOR_SCOPE = "https://api.botframework.com/.default";
 const FAILURE_PAUSE_MS = 60_000;
+const REQUEST_LIMIT_MS = 15_000;
 
 export function botConfigured(): boolean {
   const { BOT_CLIENT_ID, BOT_TENANT_ID, BOT_CLIENT_SECRET, AZURE_CLIENT_ID } = process.env;
@@ -47,6 +48,15 @@ function describeSignInError(error: unknown): string {
   return [...found].join(", ");
 }
 
+/** The credentials have no time limit, and all messages wait for the same request. A late answer is ignored. */
+function inTime<T>(request: Promise<T>): Promise<T> {
+  const limit = AbortSignal.timeout(REQUEST_LIMIT_MS);
+  const end = new Promise<never>((_, reject) => {
+    limit.addEventListener("abort", () => reject(limit.reason));
+  });
+  return Promise.race([request, end]);
+}
+
 let credential: TokenCredential | undefined;
 let pending: Promise<string> | undefined;
 let pausedUntil = 0;
@@ -55,7 +65,7 @@ async function requestToken(renew: boolean): Promise<string> {
   try {
     const asked = renew || !credential ? botCredential() : credential;
     // The credential keeps the token until shortly before it expires.
-    const result = await asked.getToken(CONNECTOR_SCOPE);
+    const result = await inTime(asked.getToken(CONNECTOR_SCOPE));
     if (!result?.token) throw new Error("no token returned");
     credential = asked;
     pausedUntil = 0;
