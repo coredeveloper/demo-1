@@ -1,6 +1,7 @@
 /*
- * Checks for the Teams bot: who may send messages, the bot's own sign-in, and
- * exactly one final message for every question. Run with:
+ * Checks for the Teams bot: who may send messages, the bot's own sign-in,
+ * exactly one final message for every question, and new tries when Teams
+ * refuses it for a moment. Run with:
  *   pnpm exec tsx scripts/checks/teams.check.ts
  * Exits 1 when a check fails. Nothing here reaches the network.
  */
@@ -168,6 +169,8 @@ async function checkValidation(keys: Keys) {
 
 const identityScopes: string[] = [];
 const signIns: { tenantId?: string; scope: string; assertion?: string }[] = [];
+/** Who asked for each token. A credential keeps its token, so only a new one gets a new token. */
+const credentials: unknown[] = [];
 let entraError: Error | null = null;
 
 /** Replaces only the calls to Microsoft Entra ID and to the identity endpoint. */
@@ -182,6 +185,7 @@ function fakeEntra() {
       tenantId: string;
       getAssertion: () => Promise<string>;
     };
+    credentials.push(this);
     signIns.push({ tenantId, scope: String(scope), assertion: await getAssertion() });
     if (entraError) throw entraError;
     return token("bot-token");
@@ -418,9 +422,18 @@ function fakeModule(path: string, exports: object) {
   load.cache[file] = fake;
 }
 
-type Post = { url: string; authorization: string | null; type: string; text: string };
+type Post = {
+  url: string;
+  authorization: string | null;
+  type: string;
+  text?: string;
+  entities?: { streamType: string }[];
+};
 const posts: Post[] = [];
-let connectorError: { status: number; body: object } | null = null;
+type Reply = Response | Promise<Response> | null;
+const accept = (): Reply => null;
+/** What the Bot Connector answers instead of its usual reply. An error is a broken connection. */
+let connectorReply: (post: Post) => Reply = accept;
 /** Bot Framework keys and the Bot Connector. Every other address is an error. */
 function fakeNetwork(keys: Keys) {
   globalThis.fetch = async (input, init) => {
@@ -428,11 +441,27 @@ function fakeNetwork(keys: Keys) {
     if (url.endsWith("/.well-known/openidconfiguration")) return Response.json({ jwks_uri: KEYS_URL });
     if (url === KEYS_URL) return Response.json(keys.jwks);
     if (!url.startsWith(SERVICE_URL)) throw new Error("unexpected request");
-    const body = JSON.parse(String(init?.body)) as { type: string; text: string };
-    posts.push({ url, authorization: new Headers(init?.headers).get("authorization"), ...body });
-    if (connectorError) return Response.json(connectorError.body, { status: connectorError.status });
-    return Response.json({ id: "stream-1" });
+    const body = JSON.parse(String(init?.body)) as Pick<Post, "type" | "text" | "entities">;
+    const post = { url, authorization: new Headers(init?.headers).get("authorization"), ...body };
+    posts.push(post);
+    return connectorReply(post) ?? Response.json({ id: "stream-1" });
   };
+}
+
+/** The waits that the code under test asked for, in milliseconds. They end at once. */
+const waits: number[] = [];
+async function withoutWaiting<T>(run: () => Promise<T>): Promise<T> {
+  const real = globalThis.setTimeout;
+  const atOnce = (done: () => void, ms = 0) => {
+    waits.push(ms);
+    return real(done, 0);
+  };
+  Object.assign(globalThis, { setTimeout: atOnce });
+  try {
+    return await run();
+  } finally {
+    globalThis.setTimeout = real;
+  }
 }
 
 async function checkEndpoint(keys: Keys) {
@@ -513,14 +542,16 @@ async function checkEndpoint(keys: Keys) {
     );
   /** Sends one signed activity and runs the background work as the server would. */
   async function send(activity: object) {
-    posts.length = tasks.length = stored.length = loadedFrom.length = storedIn.length = 0;
+    posts.length = tasks.length = stored.length = loadedFrom.length = storedIn.length = waits.length = 0;
     const response = await post(JSON.stringify(activity), await bearer(keys));
     const sentBefore = posts.length;
     const scheduled = tasks.length;
-    await quietly(async () => {
-      for (const task of tasks.splice(0)) await task();
-    });
-    const finals = posts.filter((p) => p.type === "message").map((p) => p.text);
+    await quietly(() =>
+      withoutWaiting(async () => {
+        for (const task of tasks.splice(0)) await task();
+      }),
+    );
+    const finals = posts.filter((p) => p.type === "message").map((p) => p.text ?? "");
     return { status: response.status, body: await response.text(), sentBefore, scheduled, finals };
   }
 
@@ -606,12 +637,14 @@ async function checkEndpoint(keys: Keys) {
   });
   await check("a refusal by Teams is logged with its status and code only", async () => {
     const details = `User ${USER} is not in ${TENANT}`;
-    connectorError = { status: 403, body: { error: { code: "BotNotInConversationRoster\n{}", message: details } } };
+    const error = { code: "BotNotInConversationRoster\n{}", message: details };
+    connectorReply = () => Response.json({ error }, { status: 403 });
     const first = logs.length;
     await send(message(QUESTION));
-    connectorError = null;
-    assert.ok(logs.length > first, "nothing was logged");
-    for (const line of logs.slice(first)) {
+    connectorReply = accept;
+    const lines = logs.slice(first).filter((line) => !line.startsWith("{"));
+    assert.ok(lines.length > 0, "nothing was logged");
+    for (const line of lines) {
       assert.ok(!line.includes(USER) && !line.includes(TENANT), "a log line has an ID of the reply");
       assert.match(line, /sendActivity failed \(403 BotNotInConversationRoster\)/);
     }
@@ -653,11 +686,147 @@ async function checkEndpoint(keys: Keys) {
       assert.deepEqual({ loadedFrom, storedIn }, { loadedFrom: [`web-${webId}`], storedIn: [`web-${webId}`] });
     }
   });
+  const added = message("", { type: "conversationUpdate", membersAdded: [{ id: "28:test-bot" }] });
   await check("the bot greets once when it is added", async () => {
-    const added = { type: "conversationUpdate", membersAdded: [{ id: "28:test-bot" }] };
-    const { status, scheduled, finals } = await send(message("", added));
+    const { status, scheduled, finals } = await send(added);
     assert.deepEqual([status, scheduled, finals.length], [200, 1, 1]);
     assert.match(finals[0], /Insight Assistant/);
+  });
+
+  let users = 0;
+  /** A question of a new user, so that the limit per user does not count it. */
+  const question = () => message(QUESTION, { from: { id: `29:user-${++users}`, name: NAME } });
+  const refusedWith = (status: number, headers?: HeadersInit) => () =>
+    Response.json({ error: { code: "Test" } }, { status, headers });
+  const broken = () => {
+    throw new TypeError("fetch failed");
+  };
+  /** Gives the replies one after the other to the posts that match, then the usual reply. */
+  const inTurn = (matches: (post: Post) => boolean, ...replies: (() => Reply)[]) => {
+    return (post: Post) => (matches(post) ? (replies.shift()?.() ?? null) : null);
+  };
+  /** The posts in short: "typing", "message", or the stream type for a part of a stream. */
+  const sent = () => posts.map((p) => p.entities?.[0].streamType ?? p.type);
+  const isMessage = (post: Post) => post.type === "message";
+  const isFinal = (post: Post) => post.entities?.[0].streamType === "final";
+
+  const momentary: [name: string, reply: () => Reply][] = [
+    ...[401, 403, 412, 429, 502, 503, 504].map((status): [string, () => Reply] => [
+      `a message refused with ${status}`,
+      refusedWith(status),
+    ]),
+    ["a message with a broken connection", broken],
+  ];
+  for (const [name, reply] of momentary) {
+    await check(`${name} is sent again after 1, 2 and 4 seconds, then no more`, async () => {
+      connectorReply = inTurn(isMessage, reply);
+      await send(added);
+      assert.deepEqual([sent(), waits], [["message", "message"], [1000]]);
+      connectorReply = reply;
+      await send(added);
+      connectorReply = accept;
+      assert.deepEqual([sent(), waits], [Array(4).fill("message"), [1000, 2000, 4000]]);
+    });
+  }
+  await check("a message refused for good is not sent again", async () => {
+    for (const status of [400, 404, 413, 500]) {
+      connectorReply = refusedWith(status);
+      await send(added);
+      connectorReply = accept;
+      assert.deepEqual(sent(), ["message"], String(status));
+    }
+  });
+  await check("the wait is the one that Teams names, at most 10 seconds", async () => {
+    const replies = ["3", "60", "soon"].map((value) => refusedWith(429, { "retry-after": value }));
+    connectorReply = inTurn(isMessage, ...replies);
+    await send(added);
+    connectorReply = accept;
+    assert.deepEqual(waits, [3000, 10_000, 4000]);
+  });
+  await check("only a 401 asks for a new token", async () => {
+    for (const [status, different] of [[401, 2], [503, 1]]) {
+      credentials.length = 0;
+      connectorReply = inTurn(isMessage, refusedWith(status));
+      await send(added);
+      connectorReply = accept;
+      assert.equal(new Set(credentials).size, different, String(status));
+    }
+  });
+  await check("a refused part of a growing answer is not sent again", async () => {
+    connectorReply = inTurn((p) => p.entities?.[0].streamType === "streaming", refusedWith(503));
+    await send(question());
+    connectorReply = accept;
+    assert.deepEqual(sent(), ["typing", "streaming", "message"]);
+  });
+  await check("the end of a stream is sent again, but after a 403 the answer is a normal message", async () => {
+    connectorReply = inTurn(isMessage, refusedWith(503));
+    await send(question());
+    assert.deepEqual(sent(), ["typing", "streaming", "final", "final"]);
+    connectorReply = inTurn(isMessage, refusedWith(403), refusedWith(403));
+    const { finals } = await send(question());
+    connectorReply = accept;
+    assert.deepEqual(sent(), ["typing", "streaming", "final", "message", "message"]);
+    assert.deepEqual(finals, ["Answer", "Answer", "Answer"]);
+  });
+  await check("an end of a stream that arrived although its reply was lost is not shown twice", async () => {
+    const completed = { message: "Content stream is not allowed on an already completed streamed message" };
+    const error = { code: "ContentStreamNotAllowed", ...completed };
+    connectorReply = inTurn(isFinal, refusedWith(504), () => Response.json({ error }, { status: 403 }));
+    await send(question());
+    connectorReply = accept;
+    assert.deepEqual(sent(), ["typing", "streaming", "final", "final"]);
+    assert.equal(stored.length, 2, "stored messages");
+  });
+  await check("a typing sign comes first, and the answer does not depend on it", async () => {
+    await send(question());
+    const { url, authorization, ...sign } = posts[0];
+    assert.deepEqual([url, authorization], [posts[1].url, "Bearer bot-token"]);
+    assert.deepEqual(sign, { type: "typing" });
+    const first = logs.length;
+    connectorReply = inTurn((p) => p.type === "typing" && !p.entities, refusedWith(503));
+    const refused = await send(question());
+    assert.deepEqual([sent(), refused.finals], [["typing", "streaming", "final"], ["Answer"]]);
+    assert.ok(logs.slice(first).some((line) => /typing.*sendActivity failed \(503 Test\)/.test(line)), "no log line");
+    connectorReply = inTurn((p) => p.type === "typing" && !p.entities, () => new Promise(() => {}));
+    const unanswered = await send(question());
+    connectorReply = accept;
+    assert.deepEqual(unanswered.finals, ["Answer"]);
+  });
+  await check("the final text contains every part before it, and no part is empty", async () => {
+    agentStream = () => streamOf(text("\n"), text("Two \n"), text("surveys\n"), finish("stop"));
+    await send(question());
+    agentStream = fullAnswer;
+    assert.deepEqual(posts.slice(1).map((p) => p.text), ["Two", "Two \nsurveys"]);
+  });
+  await check("the log has one line for each accepted activity and each welcome text", async () => {
+    const lines = async (activity: object) => {
+      const first = logs.length;
+      await send(activity);
+      return logs.slice(first).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+    };
+    const accepted = (type: string, action?: string) => ({
+      event: "activity",
+      surface: "teams",
+      type,
+      ...(action && { action }),
+    });
+    const update = (changes: object) => message("", { type: "conversationUpdate", ...changes });
+    const welcome = { event: "welcome", surface: "teams" };
+    assert.deepEqual(await lines(question()), [accepted("message")]);
+    assert.deepEqual(await lines(message("", { from: question().from })), [accepted("message"), welcome]);
+    assert.deepEqual(await lines(added), [accepted("conversationUpdate", "bot-added"), welcome]);
+    const others = [{ id: "29:other" }];
+    assert.deepEqual(await lines(update({ membersAdded: others })), [accepted("conversationUpdate", "member-added")]);
+    assert.deepEqual(await lines(update({ membersRemoved: others })), [
+      accepted("conversationUpdate", "member-removed"),
+    ]);
+    assert.deepEqual(await lines(update({})), [accepted("conversationUpdate", "other")]);
+    const installed = message("", { type: "installationUpdate", action: "add" });
+    assert.deepEqual(await lines(installed), [accepted("installationUpdate", "add")]);
+    connectorReply = refusedWith(403);
+    const refused = await lines(added);
+    connectorReply = accept;
+    assert.deepEqual(refused, [accepted("conversationUpdate", "bot-added")], "a welcome text that was not sent");
   });
   await check("message 21 of one user is refused with a sentence, other users are not", async () => {
     const from = (aadObjectId: string) => message("", { from: { id: "29:other", name: NAME, aadObjectId } });
