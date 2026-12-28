@@ -8,7 +8,7 @@ This repository is public. Never write an ID of a tenant, a subscription, an app
 |---|---|
 | `main.json` | The template (ARM JSON). It creates the resource group and everything inside it |
 | `main.parameters.json` | The values that are live or will be live after the next run |
-| `approved-resources.txt` | The 32 approved resources and the allowed replacements |
+| `approved-resources.txt` | The 33 approved resources and the allowed replacements |
 | `sign-in.sh` | Switches the sign-in for the web pages on and off. See "Sign-in for the web pages" |
 
 A question goes from the web chat or the Teams bot to the web app, then to Azure AI Gateway (the proxy), then to the model in Microsoft Foundry. The app signs in with its managed identity, an Azure identity without a password.
@@ -138,7 +138,7 @@ If the change is not shortly after 00:00 UTC, lower `dayCostLimitUsd` in the sam
 
 ## Sign-in for the web pages
 
-Prepared on 2026-12-26. It needs the yes of the user before somebody switches it on. Until then everybody can open the web pages.
+Approved and switched on on 2026-12-28.
 
 Azure App Service asks for the sign-in, in front of the app. The app has no code for it. There is no password: the registration `app-pruitthealth-web` in Microsoft Entra only receives the ID token of the person who signs in. Without a credential, App Service uses the OAuth 2.0 implicit flow. Microsoft does not recommend this flow. This demo uses it because it needs no password and no new app setting. The alternative without a password is a managed identity as the credential (app setting `OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID`).
 
@@ -168,7 +168,7 @@ What stays open:
 
 Everything else is closed, also `/api/poc-draft`. A flow in Copilot Studio or Power Automate that calls it needs a token then.
 
-The commands for the template above do not name `webAuthAppId`, and then the template leaves the sign-in as it is, on or off. With `webAuthAppId` the template writes the same setting as the script, but it does not test it. Use it only to create the web app again, after the yes and after `on` has worked once. Add it at the end of the parameters:
+The commands for the template above do not name `webAuthAppId`, and then the template leaves the sign-in as it is, on or off. With `webAuthAppId` the template writes the same setting as the script, but it does not test it. Use it only to create the web app again. Add it at the end of the parameters:
 
 ```bash
 webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" --query '[].appId' -o tsv)"
