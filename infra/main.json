@@ -737,7 +737,7 @@
               }
             },
             {
-              "comments": "Teams channel of the bot.",
+              "comments": "Teams channel of the bot. acceptedTerms repeats that the terms of Teams were accepted, so that a run does not take it away.",
               "type": "Microsoft.BotService/botServices/channels",
               "apiVersion": "2022-09-15",
               "name": "bot-pruitthealth-agent-dev/MsTeamsChannel",
@@ -745,7 +745,7 @@
               "dependsOn": ["[resourceId('Microsoft.BotService/botServices', 'bot-pruitthealth-agent-dev')]"],
               "properties": {
                 "channelName": "MsTeamsChannel",
-                "properties": { "isEnabled": true }
+                "properties": { "isEnabled": true, "acceptedTerms": true }
               }
             },
             {

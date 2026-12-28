@@ -184,7 +184,7 @@ webAuthAppId="$(az ad app list --filter "displayName eq 'app-pruitthealth-web'" 
 - The shared keys of the log workspace are switched off. The preview does not show this. Read `features.disableLocalAuth` of the workspace back after the run. It must be `true`. After the first run, check that the logs of the web app arrive.
 - Each run writes the complete list of app settings and all tags. Something that somebody added by hand in the portal is lost. Add it to the template instead.
 - A run restarts the web app if an app setting changes, for example `modelCallsPerDay`. Do not run it during a demo. The first runs took 7 to 12 minutes, almost all of it for the Foundry resource. The model answers during that time. Three later runs on 2026-12-26 took about two minutes each. The app stayed reachable, because Azure starts the new server before it stops the old one.
-- After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template does not accept the terms of Teams for you.
+- After a run, open the Teams channel of the bot in the portal once and check that it is still active. The template sets `acceptedTerms`, because the terms of Teams were accepted for this bot. Whoever runs it for a new bot accepts them with the run.
 - Changed limits need up to four minutes until they work. The money counted so far stays.
 - The preview cannot calculate values that Azure knows only after the creation. So it can show Modify for the app settings, the bot and the roles, although nothing changes.
 - For the full list of property changes, run the preview without `--result-format`. On 2026-12-26 it showed 20 lines with Modify and no other kind. Without a changed value in the file, only these differences are normal:
